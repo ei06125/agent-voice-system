@@ -28,6 +28,11 @@ DEFAULTS: dict[str, object] = {
     # Input device: empty follows the macOS default input. Otherwise a
     # comma-separated list of name fragments, first match wins.
     "device": "",
+    # On-screen "Mic on" pill while the microphone is open (macOS): "on" shows
+    # it and complains if it cannot; "require" keeps the microphone closed
+    # unless it is showing; "off" disables it.
+    "indicator": "on",
+    "indicator_title": "Agent Voice System",  # the pill reads "<title> · mic on"
     "whisper_threads": 4,
     # --- voice activity detection ---
     "vad_threshold": 0.5,

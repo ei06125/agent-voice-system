@@ -95,9 +95,18 @@ brew install whisper-cpp uv
 Install a release into your user account (every project):
 
 ```sh
-git tag v1.0.0            # once per release; the version is in plugin/.claude-plugin/plugin.json
 scripts/install.sh        # installs the tag that matches this checkout
 ```
+
+To release new work and install it in one step, commit it and run:
+
+```sh
+scripts/release.sh 1.1.0  # bumps the version, tests, commits, tags v1.1.0, installs
+```
+
+The installed copy is cached by version, so new work reaches Claude Code only
+under a new version number; `release.sh` is what gives it one. It changes
+nothing outside this machine unless `--push` is given.
 
 The script clones the plugin at that tag into Claude Code's plugin cache, so the
 installed copy is a snapshot: editing or deleting this checkout does not change
@@ -188,6 +197,8 @@ the same thing as a slash command.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `device` | *(empty)* | Follow the macOS default input, including when it changes. Otherwise name fragments in order of preference |
+| `indicator` | `on` | The on-screen "Mic on" pill (macOS). `on` shows it and reports when it cannot; `require` keeps the microphone closed unless it is showing; `off` disables it |
+| `indicator_title` | `Agent Voice System` | Name on the pill, which reads "<title> · mic on" |
 | `language` | `auto` | Whisper language code, or detect per utterance |
 | `model` | `large-v3-turbo` | A whisper.cpp model name, or a path to a ggml file |
 | `prompt` | *(empty)* | Vocabulary hint for Whisper (names, jargon) |
@@ -221,6 +232,15 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   listener cannot outlive its session: it stops on SIGTERM, when the Claude Code
   process disappears, when its output pipe closes, and five seconds after being
   asked to stop no matter what.
+- On macOS a pill reading "Agent Voice System · mic on" floats above every
+  window, on every Space, for as long as the microphone is open. It goes up
+  before the device is opened and comes down when it is closed (`ears pause`
+  included). It is a separate small program held by a pipe from the listener,
+  so it disappears with the listener however that ends. If it cannot be shown
+  the session is told at once and `ears status` says so; with
+  `"indicator": "require"` the microphone stays closed instead. It is compiled
+  on first use and needs the Xcode command line tools (`ears doctor` checks).
+  Drag it anywhere; it remembers.
 - One session holds the microphone at a time. A second session waits and takes
   over when the first ends. Headless runs (`claude -p`) never listen.
 - Speech output is local as well. What is spoken is not logged. The voice
@@ -252,6 +272,7 @@ against a recording instead of the microphone.
 
 ```
 scripts/install.sh           install, upgrade or remove a tagged release
+scripts/release.sh           bump the version, test, tag, then install
 .claude-plugin/marketplace.json   development marketplace, loaded in place from this checkout
 plugin/
   .claude-plugin/plugin.json   the version; keep in step with pyproject.toml (a test checks)
@@ -271,6 +292,7 @@ plugin/
     batcher.py               when to push
     events.py                formatting and pacing within the harness's limits
     audio.py                 microphone and file sources
+    indicator.py, .swift     the on-screen "mic on" pill and the guard around the microphone
     cli.py, config.py        commands, settings, state files
     lock.py                  one microphone holder, one voice server
     protocol.md              what the model is told at session start

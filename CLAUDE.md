@@ -27,6 +27,14 @@ When the plugin is enabled, a `SessionStart` hook has already told you what the
   In particular the signal handler must not take a lock, log, or call
   `Event.set()`: three SIGTERMs arrive together at session end, Python nests the
   handler, and a lock taken there deadlocks with the microphone open.
+- **The microphone must not be open without the indicator, nor the indicator
+  up without the microphone.** `indicator.GuardedSource` wraps the microphone
+  so that every open and close passes through it; open the microphone through
+  it and nowhere else in the listener. The widget (`indicator.swift`) starts
+  hidden, shows only when told, and exits when its stdin closes: keep it in the
+  listener's process group, with its own pipes (never the listener's stdout),
+  and add no teardown that the listener would have to run. Tests use a
+  stand-in widget; the ones that run the real program never send `on`.
 - **Do not make the machine speak to test.** `voice_server.VoiceServer` takes
   an engine and a player; the tests pass stand-ins. Run `ears say` for real
   only when the user is there to hear it and asked for speech.

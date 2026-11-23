@@ -63,6 +63,12 @@ missing=""
 command -v uv >/dev/null 2>&1 || missing="$missing uv"
 command -v whisper-server >/dev/null 2>&1 || missing="$missing whisper-cpp"
 [ -z "$missing" ] || die "missing:$missing   (brew install$missing)"
+# The on-screen "mic on" pill is compiled on first use. Without a compiler the
+# listener still runs and says the pill is missing, so this only warns.
+if ! xcode-select -p >/dev/null 2>&1 || ! command -v swiftc >/dev/null 2>&1; then
+  echo "install: warning: no Swift compiler, so the on-screen microphone indicator cannot be built." >&2
+  echo "install:          xcode-select --install   (or set \"indicator\": \"off\" in $home/config.json)" >&2
+fi
 
 [ -n "$source_url" ] || source_url="file://$repo"
 if [ -z "$ref" ]; then
@@ -108,4 +114,5 @@ claude plugin list 2>/dev/null | grep -A4 "${PLUGIN}@${MARKETPLACE}" || true
 echo
 echo "Installed $PLUGIN $ref (scope: $SCOPE). Start a new Claude Code session: monitors are armed at session start."
 echo "Every interactive session on this machine will then open the microphone; \`ears pause\` closes it."
+echo "While it is open a pill reading \"Agent Voice System · mic on\" floats on screen (built on first use)."
 echo "Check the installation: ears doctor   (on PATH inside a session, or run the installed bin/ears)"

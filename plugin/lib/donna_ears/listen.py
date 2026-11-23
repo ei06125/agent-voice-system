@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from . import audio, config, events, owner, ownercheck, stt, textfilter, voice
+from . import audio, config, events, indicator, owner, ownercheck, stt, textfilter, voice
 from .batcher import Batcher, Utterance
 from .lock import FileLock
 from .segmenter import FRAME_SAMPLES, SAMPLE_RATE, Segmenter
@@ -134,6 +134,8 @@ class Listener:
         # Used only by the transcription worker; loads its model lazily there.
         self.owner = ownercheck.OwnerCheck(cfg, log, self.error_once)
         self.speaker_dropped = 0
+        # The on-screen pill; made in _serve, and only for a real microphone.
+        self.indicator: indicator.Indicator | None = None
 
     # ------------------------------------------------------------------ state
 
@@ -161,6 +163,7 @@ class Listener:
                 speaker=dict(self.owner.counts, dropped=self.speaker_dropped),
                 last_voice_at=self.last_voice_wall,
                 whisper_pid=self.server.pid if self.server else 0,
+                indicator=self.indicator.status() if self.indicator else "off",
             )
             try:
                 config.write_json_atomic(config.state_path(os.getpid()), self._state)
@@ -301,6 +304,12 @@ class Listener:
             )
         self.write_state("starting")
 
+        if not self.args.input_file and indicator.mode(self.cfg) != "off":
+            # Started now, hidden, so that building it the first time overlaps
+            # the speech model loading. It is shown when the microphone opens.
+            self.indicator = indicator.Indicator(self.cfg, self.log, stopping=self._stopping)
+            self.indicator.prepare()
+
         if not stt.model_path(self.cfg).exists():
             if not stt.model_is_named(self.cfg):
                 return self._fatal(f"speech model not found: {stt.model_path(self.cfg)}")
@@ -333,6 +342,8 @@ class Listener:
             )
         else:
             source = audio.MicSource(str(self.cfg["device"]))
+            if self.indicator:
+                source = indicator.GuardedSource(source, self.indicator)
         try:
             return self._capture(source)
         finally:
@@ -388,6 +399,8 @@ class Listener:
 
             if now >= next_state:
                 next_state = now + 2.0
+                if opened and not paused:
+                    self._check_indicator()
                 self.write_state()
 
             if paused:
@@ -421,6 +434,7 @@ class Listener:
                 last_frame = time.monotonic()
                 self.log.info("listening on %s", source.name)
                 self.write_state("listening", device=source.name)
+                self._report_indicator()
 
             try:
                 frame = source.read(timeout=0.25)
@@ -528,6 +542,32 @@ class Listener:
             changed = True
         if changed:
             self.write_state()
+
+    def _check_indicator(self) -> None:
+        """The microphone is open: the pill must be up. Called every 2 s."""
+        shown_by = self.indicator
+        if shown_by is None or self._stopping() or shown_by.ensure():
+            return
+        if shown_by.required:
+            # Close the microphone; reopening fails until the pill can be shown.
+            self._reopen.set()
+        self._report_indicator()
+
+    def _report_indicator(self) -> None:
+        shown_by = self.indicator
+        if shown_by is None or shown_by.shown:
+            return
+        consequence = (
+            "the microphone is being closed until it can be"
+            if shown_by.required
+            else "the microphone is OPEN WITHOUT IT. `ears pause` closes the microphone; "
+            "setting `indicator` to `require` keeps it closed whenever the indicator is missing"
+        )
+        self.error_once(
+            "indicator",
+            "the on-screen microphone indicator cannot be shown "
+            f"({shown_by.problem or 'unknown reason'}); {consequence}.",
+        )
 
     def _on_open(self, device: str) -> None:
         """Capture (re)opened: a new device, perhaps, and a new epoch."""

@@ -138,3 +138,18 @@ def test_the_installer_parses_and_documents_itself():
         [str(script), "--help"], capture_output=True, text=True, check=True
     ).stdout
     assert "--ref" in help_text and "--uninstall" in help_text
+
+
+def test_the_release_script_parses_documents_itself_and_refuses_nonsense():
+    import subprocess
+
+    script = REPO / "scripts" / "release.sh"
+    assert os.access(script, os.X_OK)
+    assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+    help_text = subprocess.run(
+        [str(script), "--help"], capture_output=True, text=True, check=True
+    ).stdout
+    assert "--no-install" in help_text and "--push" in help_text
+    for arguments in ([], ["one.two"], ["--frobnicate"]):  # all stop before touching anything
+        refused = subprocess.run([str(script), *arguments], capture_output=True, text=True)
+        assert refused.returncode == 1 and refused.stderr.startswith("release:")

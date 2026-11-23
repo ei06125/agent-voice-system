@@ -117,6 +117,11 @@ def _describe(listener: dict) -> str:
             session=str(listener.get("session_id", "?"))[:8],
         ),
     ]
+    shown = str(listener.get("indicator") or "")
+    if shown.startswith("failed"):
+        lines.append(f"      on-screen indicator NOT SHOWN - {shown[8:]}")
+    elif status == "listening" and shown == "shown":
+        lines.append("      on-screen indicator shown")
     speaker_mode = listener.get("speaker_mode")
     if speaker_mode and speaker_mode != "off":
         counts = listener.get("speaker") or {}
@@ -535,7 +540,23 @@ def cmd_doctor(args) -> int:
         f"({os.environ.get('TERM_PROGRAM') or 'unknown'}): "
         "System Settings > Privacy & Security > Microphone"
     )
-    from . import voice
+    from . import indicator, voice
+
+    pill = indicator.mode(cfg)
+    if sys.platform != "darwin":
+        print("      on-screen indicator: macOS only")
+    elif pill == "off":
+        print("      on-screen indicator: off (`indicator` setting)")
+    elif os.access(indicator.binary_path(), os.X_OK):
+        report(True, "on-screen indicator", f"{pill}, built")
+    elif indicator.find_swiftc():
+        report(True, "on-screen indicator", f"{pill}; it is compiled on first use")
+    else:
+        report(
+            False,
+            "on-screen indicator",
+            "the Swift compiler is missing, so it cannot be built - xcode-select --install",
+        )
 
     engine = str(cfg["voice_engine"]).lower()
     if engine == "say":
