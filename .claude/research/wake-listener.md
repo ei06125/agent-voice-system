@@ -27,22 +27,34 @@ started at login.
 ## 2. What the base branch already gives us
 
 - **The session to resume is already well defined.** `ears pause` closes the
-  microphone, but the listener keeps `mic.lock` (`listen.py`, `_capture`: a
-  pause only calls `source.close()`). So "the session that had the lock before
-  `ears pause`" is the current lock holder, and there is exactly one.
-  `control.json` is the switch it reads every 0.3 s, and it records that
-  holder's session id. Resuming it by voice is therefore the same thing `ears
-  resume` does: `config.write_control(paused=False)`. No new IPC is needed.
-- **Who is listening is already visible.** `config.listeners()` returns the
-  state of every live listener (`listening`, `paused`, `standby`, `starting`,
-  `error`) and clears out the files dead listeners left behind.
-- **The open question mostly resolves itself.** The issue asks what should
-  happen when sessions are running but none of them held the lock. When the
-  holder exits, the kernel releases its `flock`. A standby listener then takes
-  the lock, and `_serve` resets `paused=False` because `control.json` names
-  another session. That listener starts listening by itself, so the wake
-  listener never sees this case. Only sessions whose listener is in `error` or
-  `standby/unattended` are left. §5 proposes treating that like "no session".
+  microphone, but the listener keeps `mic.lock` (`listen.py` `_capture`
+  L391-398: a pause only calls `source.close()`). So "the session that had the
+  lock before `ears pause`" is the current lock holder, and there is at most
+  one. `control.json` is the switch it reads every 0.3 s, and it records that
+  holder's session id. Resuming it by voice is the same thing `ears resume`
+  does: `config.write_control(paused=False)`.
+- **Who holds the lock is visible from state files alone.** `mic.lock` cannot
+  be queried without trying to take it, but only the process that holds it
+  reaches `_serve`/`_capture`, and only they write `starting`, `listening`,
+  `paused` or `error`. `cli._active` counts exactly those four as "the
+  listener that holds the microphone". The other live states are both
+  `standby`: `detail="another session holds the microphone"` (attended,
+  retrying `mic.lock` every 2.0 s, `run` L256-262) and `detail="unattended
+  session"` (never takes the lock, L252). `config.listeners()` returns live
+  listeners and removes files dead ones left.
+- **`error` is a lock holder, not a leftover.** `_capture` writes it when
+  `source.open()` fails (L419-428) and keeps retrying with backoff up to 30 s,
+  still holding the lock. A fatal error (`_fatal`, L283-291) also writes
+  `error`, but only while that listener shuts down: `run`'s `finally` releases
+  the lock and deletes `listener-<pid>.json`, and `bin/ears` does not restart
+  on exit 75. A session whose listener died fatally, or was stopped with
+  `ears stop`, has **no listener file at all**.
+- **What happens when the holder exits.** The kernel releases its `flock`; an
+  attended standby listener takes it within 2 s, and `_serve` writes
+  `paused=False` because `control.json` names another session. So "sessions
+  running, holder gone" heals itself, but for up to 2 s the wake listener sees
+  attended standby listeners and no holder. It must not launch in that window
+  (§4.1).
 - **The pieces this needs already exist:** Silero VAD, onnxruntime, numpy,
   `indicator.GuardedSource`, the `FileLock`, and the file-fed test harness
   (`--input-file`, `audio.FileSource`).
@@ -90,18 +102,43 @@ The choice is made by the bake-off in §6, not by this table.
 
 ```
 login ─► wake service (LaunchAgent, KeepAlive)
-           │ every 0.5 s: config.listeners()
+           │ every 0.5 s: config.listeners() ─► state table §4.1
            │
-           ├─ some listener is listening/starting ─► microphone CLOSED, idle
+           ├─ ARMED (holder paused, or no session) ─► open the mic
+           │       16 kHz mono ─► (Silero VAD gate) ─► keyword spotter
+           │                                           │ "I love you 3000"
+           │                                           ▼
+           │       close own microphone FIRST, then act:
+           │         • holder paused ─► write_control(paused=False)
+           │         • no session    ─► start Warp + tmux + `claude --model haiku`
            │
-           └─ none is listening ─► open the mic through GuardedSource
-                   16 kHz mono ─► (Silero VAD gate) ─► keyword spotter
-                                                       │ "I love you 3000"
-                                                       ▼
-                   close own microphone FIRST, then act:
-                     • a paused lock holder exists ─► write_control(paused=False)
-                     • otherwise ─► start Warp + tmux + `claude --model haiku`
+           └─ any other state ─► microphone CLOSED, idle
 ```
+
+### 4.1 What "a Claude session is running" means, and every state
+
+**Definition.** A Claude session is running when `config.listeners()`
+returns at least one listener that is attended (not `standby` with
+`detail="unattended session"`) and whose `claude_pid` is alive
+(`config.pid_alive`). This is the only view of Claude sessions the code has:
+each listener records `claude_pid` from `CLAUDE_PID`, and its watchdog stops
+it within about 1 s of that process dying (`listen.py` `_watchdog`). Under
+`claude -p` monitors do not run and `CLAUDE_CODE_SESSION_ATTENDED=0`, so such
+runs never count. The approximation is that a Claude session with no listener
+file (plugin disabled, `ears stop`, fatal exit) is invisible; §5.1 asks the
+owner about it.
+
+| What `config.listeners()` shows | Meaning | Wake listener |
+| --- | --- | --- |
+| a holder `listening` or `starting` | ears is on | mic closed. `ears listen` hears the phrase; `textfilter` drops it (below). |
+| a holder `paused` | ears is off, session running | **armed**. Phrase ⇒ resume that holder, after checking `control.json` `session` equals its `session_id` (if not: log, do nothing). |
+| a holder `error` | the holder is retrying its own open, or shutting down fatally | mic closed, no launch, log once. A fatal holder disappears within seconds and the next row applies. |
+| no holder, an attended `standby` | the holder just left; a standby takes over within 2 s | mic closed, no launch. If it lasts over 10 s, log it and keep waiting. |
+| no holder, only unattended `standby`, or nothing | no Claude session running | **armed**. Phrase ⇒ launch, with a 30 s cooldown. |
+
+After acting, the wake listener stays closed until the target reaches
+`listening` (resume: up to 5 s; launch: up to 90 s), then follows the table
+again. If the target never gets there, it logs that and re-arms.
 
 - **A separate process from `ears listen`**, with its own lock
   (`run/wake.lock`) so only one runs at a time. It runs under the plugin's uv
@@ -142,14 +179,20 @@ login ─► wake service (LaunchAgent, KeepAlive)
 
 ## 5. Proposed answers to what is still open (owner to confirm)
 
-1. **Sessions running, no paused lock holder** (only `error` or unattended
-   listeners): treat it as "no session" and launch a new one. The log says why.
+1. **A Claude session that has no listener file** (plugin not enabled, `ears
+   stop`, or a fatal listener error) is invisible under §4.1's definition, so
+   the phrase would launch a new session next to it. Proposed: accept that,
+   because there is nothing to resume in it, and log `action=launch
+   reason=no-listener`. The alternative is to also look for live `claude`
+   processes and do nothing when one exists, which leaves the phrase with no
+   effect. An `error` holder or an attended `standby` never leads to a launch
+   (§4.1).
 2. **Owner-only later:** once voice biometrics ships, run
    `ownercheck` on the buffered phrase audio before acting. Until then, as
    decided, anyone can say it.
 3. **"Go deaf":** there is no such command in the code today. The wake listener
-   treats any state with no `listening` listener as "ears is off", so pause,
-   no listener at all, and any future "deaf" command are covered the same way.
+   is armed only in the two rows of §4.1 marked armed; a future "deaf"
+   command must map onto one of those rows.
 
 ## 6. How it is tested and chosen (no live microphone)
 
@@ -175,6 +218,11 @@ All of this runs from files, per CLAUDE.md.
      `textfilter` drops a lone key-phrase utterance.
   4. No session: the launcher stand-in is called once, and only once within
      the cooldown.
+  5. One test per row of §4.1, built from state files written into the
+     private `DONNA_HOME` (live pids from stand-in processes): a holder in
+     `error`, attended `standby` with no holder, and a dead `claude_pid` each
+     produce the row's action and nothing else; the phrase never launches
+     while a holder or an attended standby exists.
   Tests never start Warp, tmux or Claude, and never touch the real home.
   `DONNA_HOME` is private, and temporary paths are compared after `realpath`
   (macOS `/var` → `/private/var`).
