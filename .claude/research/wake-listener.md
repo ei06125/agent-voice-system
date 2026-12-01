@@ -104,49 +104,24 @@ The choice is made by the bake-off in §6, not by this table.
 login ─► wake service (LaunchAgent, KeepAlive)
            │ every 0.5 s: config.listeners() ─► state table §4.1
            │
-           ├─ ARMED (holder paused, or no session) ─► open the mic
+           ├─ ARMED (holder paused, or no session) and mic-open.lock free
+           │  and no live mic-want ─► take mic-open.lock, open the mic (§4.2)
            │       16 kHz mono ─► (Silero VAD gate) ─► keyword spotter
            │                                           │ "I love you 3000"
            │                                           ▼
-           │       close own microphone FIRST, then act:
+           │       close own microphone, release mic-open.lock, then act:
            │         • holder paused ─► write_control(paused=False)
            │         • no session    ─► start Warp + tmux + `claude --model haiku`
            │
            └─ any other state ─► microphone CLOSED, idle
 ```
 
-### 4.1 What "a Claude session is running" means, and every state
+- **A separate process from `ears listen`.** One wake service per user is
+  enough, guaranteed by `run/wake.lock` (a `FileLock`). That lock says only
+  "the wake service is running"; it has nothing to do with the microphone.
+  It imports nothing from the voice server's environment (Kokoro, PyTorch),
+  per CLAUDE.md.
 
-**Definition.** A Claude session is running when `config.listeners()`
-returns at least one listener that is attended (not `standby` with
-`detail="unattended session"`) and whose `claude_pid` is alive
-(`config.pid_alive`). This is the only view of Claude sessions the code has:
-each listener records `claude_pid` from `CLAUDE_PID`, and its watchdog stops
-it within about 1 s of that process dying (`listen.py` `_watchdog`). Under
-`claude -p` monitors do not run and `CLAUDE_CODE_SESSION_ATTENDED=0`, so such
-runs never count. The approximation is that a Claude session with no listener
-file (plugin disabled, `ears stop`, fatal exit) is invisible; §5.1 asks the
-owner about it.
-
-| What `config.listeners()` shows | Meaning | Wake listener |
-| --- | --- | --- |
-| a holder `listening` or `starting` | ears is on | mic closed. `ears listen` hears the phrase; `textfilter` drops it (below). |
-| a holder `paused` | ears is off, session running | **armed**. Phrase ⇒ resume that holder, after checking `control.json` `session` equals its `session_id` (if not: log, do nothing). |
-| a holder `error` | the holder is retrying its own open, or shutting down fatally | mic closed, no launch, log once. A fatal holder disappears within seconds and the next row applies. |
-| no holder, an attended `standby` | the holder just left; a standby takes over within 2 s | mic closed, no launch. If it lasts over 10 s, log it and keep waiting. |
-| no holder, only unattended `standby`, or nothing | no Claude session running | **armed**. Phrase ⇒ launch, with a 30 s cooldown. |
-
-After acting, the wake listener stays closed until the target reaches
-`listening` (resume: up to 5 s; launch: up to 90 s), then follows the table
-again. If the target never gets there, it logs that and re-arms.
-
-- **A separate process from `ears listen`**, with its own lock
-  (`run/wake.lock`) so only one runs at a time. It runs under the plugin's uv
-  environment and imports nothing from the voice server's environment (Kokoro,
-  PyTorch), per CLAUDE.md.
-- **Only one of the two holds the microphone at any moment.** The wake
-  listener opens the mic only when no listener is `listening` or `starting`.
-  It closes it **before** it resumes a session or starts one.
 - **The indicator rule holds.** The wake listener opens the mic only through
   `indicator.GuardedSource`, like the listener does. The pill gets a distinct
   state, for example "<title> · waiting for the phrase", so a closed
@@ -177,6 +152,78 @@ again. If the target never gets there, it logs that and re-arms.
   a small signed app bundle or helper as its responsible process. This is the
   first thing to prove on the Mac, before the spotter work.
 
+### 4.1 What "a Claude session is running" means, and every state
+
+**Definition.** A Claude session is running when `config.listeners()`
+returns at least one listener that is attended (not `standby` with
+`detail="unattended session"`) and whose `claude_pid` is alive
+(`config.pid_alive`). This is the only view of Claude sessions the code has:
+each listener records `claude_pid` from `CLAUDE_PID`, and its watchdog stops
+it within about 1 s of that process dying (`listen.py` `_watchdog`). Under
+`claude -p` monitors do not run and `CLAUDE_CODE_SESSION_ATTENDED=0`, so such
+runs never count. The approximation is that a Claude session with no listener
+file (plugin disabled, `ears stop`, fatal exit) is invisible; §5.1 asks the
+owner about it.
+
+| What `config.listeners()` shows | Meaning | Wake listener |
+| --- | --- | --- |
+| a holder `listening` or `starting` | ears is on | mic closed. `ears listen` hears the phrase; `textfilter` drops it (below). |
+| a holder `paused` | ears is off, session running | **armed**. Phrase ⇒ resume that holder, after checking `control.json` `session` equals its `session_id` (if not: log, do nothing). |
+| a holder `error` | the holder is retrying its own open, or shutting down fatally | mic closed, no launch, log once. A fatal holder disappears within seconds and the next row applies. |
+| no holder, an attended `standby` | the holder just left; a standby takes over within 2 s | mic closed, no launch. If it lasts over 10 s, log it and keep waiting. |
+| no holder, only unattended `standby`, or nothing | no Claude session running | **armed**. Phrase ⇒ launch, with a 30 s cooldown. |
+
+After acting, the wake listener stays closed until the target reaches
+`listening` (resume: up to 5 s; launch: up to 90 s), then follows the table
+again. If the target never gets there, it logs that and re-arms.
+
+### 4.2 One owner of the microphone device
+
+Polling state files cannot keep two processes off the device: `_capture`
+opens the device before it writes `listening`, and a typed `ears resume` or a
+standby takeover reopens it within 0.3 s, whatever the wake listener last
+saw. So the design adds a real lock, nested under the existing one:
+
+- **`mic.lock` keeps its meaning**: the session that owns the microphone,
+  held from before `_serve` until the listener exits, paused or not. The wake
+  listener never takes it. That is what lets the paused holder stay "the
+  session that had the lock before `ears pause`".
+- **`run/mic-open.lock` (new, `FileLock`) is the device**: whoever has the
+  device open holds it, and nobody opens the device without it. Lock order is
+  `mic.lock` then `mic-open.lock`; the wake listener takes only the second.
+  Like `mic.lock`, the kernel releases it however its holder dies.
+- **The listener takes it in `GuardedSource.open()`** and releases it in
+  `close()`, after the device is closed and the pill is down, so every open
+  path in `_capture` is covered without touching the capture loop or the
+  signal handler. Before trying, it writes `run/mic-want` with its pid and
+  waits up to 2 s, retrying every 50 ms; it removes `mic-want` once it has the
+  lock. If the 2 s run out, `open()` raises `SourceError`, which `_capture`
+  already turns into `error` and a retry.
+- **The wake listener yields.** It opens the device only after a
+  non-blocking acquire of `mic-open.lock` succeeds and no `mic-want` names a
+  live pid. While open, it checks `mic-want` between frames (every 100 ms at
+  most) and, if a live pid wants the device, closes it, hides its pill,
+  releases the lock and goes back to §4.1.
+- **Handoff, paused holder → wake → holder.** Pause: the holder closes the
+  device and releases `mic-open.lock`; the wake listener sees `paused`, takes
+  the lock and opens. Phrase: the wake listener closes the device, releases
+  the lock, writes `paused=False`, and stays closed (§4.1). The holder's
+  next 0.3 s control read takes the lock and opens. A typed `ears resume`
+  goes the same way through `mic-want`. Launch: the same, with a new listener
+  at the end.
+
+**How the race is tested** (no microphone, §6): a stand-in device that
+appends `open`/`close` with `time.monotonic_ns()` and the pid to a shared
+file, wrapped by the real `GuardedSource` with a stand-in widget. A real
+`ears listen --input-file` holder and the wake listener run as separate
+processes in a private `DONNA_HOME`, while the test toggles `paused` 200
+times at random intervals between 0 and 0.5 s, sometimes by `ears
+resume`, sometimes by the stand-in phrase, and kills the wake listener
+with `SIGKILL` once. Pass: the open intervals never overlap, the holder is
+`listening` within 0.5 s of every resume, and a killed wake listener never
+keeps the holder off the device. A unit test covers the 2 s timeout with a
+wake listener frozen by `SIGSTOP`: the holder reports `error` and does not
+open.
 ## 5. Proposed answers to what is still open (owner to confirm)
 
 1. **A Claude session that has no listener file** (plugin not enabled, `ears
@@ -218,7 +265,8 @@ All of this runs from files, per CLAUDE.md.
      `textfilter` drops a lone key-phrase utterance.
   4. No session: the launcher stand-in is called once, and only once within
      the cooldown.
-  5. One test per row of §4.1, built from state files written into the
+  5. The device-lock race test of §4.2.
+  6. One test per row of §4.1, built from state files written into the
      private `DONNA_HOME` (live pids from stand-in processes): a holder in
      `error`, attended `standby` with no holder, and a dead `claude_pid` each
      produce the row's action and nothing else; the phrase never launches
@@ -231,11 +279,13 @@ All of this runs from files, per CLAUDE.md.
 
 1. Prove the LaunchAgent gets the microphone on the Mac (§4, permission risk).
 2. Run the bake-off from files: sherpa-onnx first, openWakeWord only if needed.
-3. Wake service: the state watch, GuardedSource, resume, lock, log. TDD with
-   the scenarios in §6.
-4. `textfilter` key-phrase rule (scenario 3).
-5. The launcher for Warp, tmux and Haiku, plus the cooldown.
-6. `install.sh --wake`, then README and `ears status` showing the wake
+3. `mic-open.lock` and `mic-want` in `GuardedSource`, with the race test
+   (§4.2); then the listener's lifecycle tests, as CLAUDE.md requires.
+4. Wake service: the state table, GuardedSource, resume, log. TDD with the
+   scenarios in §6.
+5. `textfilter` key-phrase rule (scenario 3).
+6. The launcher for Warp, tmux and Haiku, plus the cooldown.
+7. `install.sh --wake`, then README and `ears status` showing the wake
    listener.
 
 ## Sources
