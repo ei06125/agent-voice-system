@@ -55,19 +55,49 @@ case "$command_name" in
     }
     trap forward TERM INT HUP
 
+    # When uv cannot build the environment (no wheels for this Python, say),
+    # Python never starts, so the listener's own logger never runs and the
+    # error would only reach the monitor's stderr. Keep each run's stderr in
+    # a file, replay it to stderr when the run ends, and copy its tail into
+    # the log when the run failed. The listener writes nothing that was said
+    # to stderr: its own crashes go to the log, whisper-server's output to
+    # whisper-server.log.
+    ears_dir="${DONNA_HOME:-$HOME/.donna}/ears"
+    log_file="$ears_dir/ears.log"
+    errors="$ears_dir/run/listener.stderr"
+    mkdir -p "$ears_dir/run" 2>/dev/null && : >"$errors" 2>/dev/null || errors=""
+    log_error() {
+      [ -n "$errors" ] || return 0
+      printf '%s %s ERROR launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S,000')" "$$" "$1" \
+        >>"$log_file" 2>/dev/null
+    }
+
     delay=2
     quick_failures=0
     while :; do
       started=$(date +%s)
-      "$UV" run --quiet --script "$SCRIPT" "$@" &
+      if [ -n "$errors" ]; then
+        "$UV" run --quiet --script "$SCRIPT" "$@" 2>"$errors" &
+      else
+        "$UV" run --quiet --script "$SCRIPT" "$@" &
+      fi
       child=$!
       wait "$child"
       status=$?
       # A trapped signal interrupts `wait`; collect the child before deciding.
       while kill -0 "$child" 2>/dev/null; do wait "$child"; status=$?; done
       child=""
+      [ -n "$errors" ] && cat "$errors" >&2
 
       [ "$stopping" -eq 1 ] && exit 0
+      if [ "$status" -ne 0 ]; then
+        if [ -n "$errors" ] && [ -s "$errors" ]; then
+          log_error "the listener exited with status $status; the last of its stderr:"
+          tail -n 40 "$errors" | sed 's/^/    /' >>"$log_file" 2>/dev/null
+        else
+          log_error "the listener exited with status $status"
+        fi
+      fi
       # 0: clean stop. 75: a problem only the user can fix, already reported.
       case "$status" in 0 | 75) exit "$status" ;; esac
       kill -0 "$owner" 2>/dev/null || exit 0
@@ -79,6 +109,7 @@ case "$command_name" in
         delay=2
       fi
       if [ "$quick_failures" -ge 5 ]; then
+        log_error "the listener keeps crashing on start; giving up"
         echo "[ears error] the listener keeps crashing on start (exit $status) and has given up. Details: ${DONNA_HOME:-$HOME/.donna}/ears/ears.log"
         exit 75
       fi

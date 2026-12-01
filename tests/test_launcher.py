@@ -1,0 +1,60 @@
+"""bin/ears runs the listener under uv. When uv itself fails (it cannot
+resolve the dependencies, say), Python never starts and the listener's own
+logger never runs, so the launcher has to put uv's error in ears.log: that
+log should be enough to diagnose a deaf session (issue #4)."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+LAUNCHER = REPO / "plugin" / "bin" / "ears"
+
+UV_ERROR = (
+    "error: No solution found when resolving script dependencies\n"
+    "  cause: Because onnxruntime>=1.18.0 has no wheels with a matching Python ABI tag"
+)
+
+
+def dead_pid() -> int:
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
+
+
+def run_listen_with_stand_in_uv(tmp_path: Path, uv_body: str) -> tuple:
+    """Run `ears listen` with a stand-in uv first on PATH. The owning session
+    is already gone, so the supervisor stops after the first exit instead of
+    retrying."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text("#!/bin/bash\n" + uv_body)
+    uv.chmod(0o755)
+    home = tmp_path / "donna"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EARS_")}
+    env.update(PATH=f"{bin_dir}:{env['PATH']}", DONNA_HOME=str(home), CLAUDE_PID=str(dead_pid()))
+    result = subprocess.run(
+        [str(LAUNCHER), "listen"], env=env, capture_output=True, text=True, timeout=30
+    )
+    log = home / "ears" / "ears.log"
+    return result, (log.read_text() if log.exists() else "")
+
+
+def test_a_uv_failure_is_written_to_the_log(tmp_path):
+    stand_in = f"cat >&2 <<'EOF'\n{UV_ERROR}\nEOF\nexit 1\n"
+    result, log = run_listen_with_stand_in_uv(tmp_path, stand_in)
+    assert "listener exited with status 1" in log
+    assert "No solution found when resolving script dependencies" in log
+    assert "no wheels with a matching Python ABI tag" in log
+    # Still on stderr as before, and never on stdout, which wakes the model.
+    assert "No solution found" in result.stderr
+    assert result.stdout == ""
+
+
+def test_a_clean_exit_adds_nothing_to_the_log(tmp_path):
+    result, log = run_listen_with_stand_in_uv(tmp_path, "echo 'a warning' >&2\nexit 0\n")
+    assert result.returncode == 0
+    assert log == ""
+    assert "a warning" in result.stderr
