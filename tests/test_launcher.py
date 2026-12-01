@@ -144,9 +144,11 @@ def test_concurrent_launchers_keep_their_own_stderr(tmp_path):
         assert f"{tag} first" in stderr and f"{tag} second" in stderr
         assert other not in stderr
         assert "\0" not in stderr
-    log = (home / "ears" / "ears.log").read_text()
+    log = (home / "ears" / "ears.log").read_text().splitlines()
     for tag in ("A", "B"):
-        assert f"{tag} first" in log and f"{tag} second" in log
+        # Each copied line names its launcher, even if the two interleave.
+        prefix = f"    [{launchers[tag].pid}] "
+        assert f"{prefix}{tag} first" in log and f"{prefix}{tag} second" in log
     assert not list((home / "ears" / "run").glob("*.stderr"))
 
 

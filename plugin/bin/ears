@@ -108,7 +108,9 @@ case "$command_name" in
           log_error "the listener started, then exited with status $status (stderr not logged)"
         elif [ -n "$errors" ] && [ -s "$errors" ]; then
           log_error "the listener exited with status $status before starting; its stderr:"
-          tail -n 40 "$errors" | (umask 077 && sed 's/^/    /' >>"$log_file") 2>/dev/null
+          # Each line carries the launcher's pid: concurrent failures append
+          # to the same log and their lines may interleave.
+          tail -n 40 "$errors" | (umask 077 && sed "s/^/    [$$] /" >>"$log_file") 2>/dev/null
         else
           log_error "the listener exited with status $status"
         fi
