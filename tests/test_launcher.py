@@ -58,3 +58,25 @@ def test_a_clean_exit_adds_nothing_to_the_log(tmp_path):
     assert result.returncode == 0
     assert log == ""
     assert "a warning" in result.stderr
+
+
+def test_a_fresh_state_tree_is_private_from_the_first_launch(tmp_path):
+    """The launcher writes its state before Python's config.ensure_dirs()
+    runs, and ensure_dirs() does not tighten directories that already exist,
+    so the launcher must create them as privately as ensure_dirs() would."""
+    home = tmp_path / "fresh-donna"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text("#!/bin/bash\necho 'uv failed' >&2\nexit 1\n")
+    uv.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EARS_")}
+    env.update(PATH=f"{bin_dir}:{env['PATH']}", DONNA_HOME=str(home), CLAUDE_PID=str(dead_pid()))
+    subprocess.run(
+        [str(LAUNCHER), "listen"], env=env, capture_output=True, timeout=30, umask=0o022
+    )
+    log = home / "ears" / "ears.log"
+    assert "uv failed" in log.read_text()
+    for path in (home, home / "ears", home / "ears" / "run", log):
+        assert path.stat().st_mode & 0o077 == 0, f"{path} is {oct(path.stat().st_mode)}"
+

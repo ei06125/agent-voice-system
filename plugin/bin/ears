@@ -65,11 +65,16 @@ case "$command_name" in
     ears_dir="${DONNA_HOME:-$HOME/.donna}/ears"
     log_file="$ears_dir/ears.log"
     errors="$ears_dir/run/listener.stderr"
-    mkdir -p "$ears_dir/run" 2>/dev/null && : >"$errors" 2>/dev/null || errors=""
+    # This runs before the listener's config.ensure_dirs(), which makes the
+    # state tree readable by the user only (0700) but does not tighten
+    # directories that already exist. So create the tree, and every file
+    # written here, under umask 077, in subshells so that uv and the listener
+    # keep the inherited umask.
+    (umask 077 && mkdir -p "$ears_dir/run" && : >"$errors") 2>/dev/null || errors=""
     log_error() {
       [ -n "$errors" ] || return 0
-      printf '%s %s ERROR launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S,000')" "$$" "$1" \
-        >>"$log_file" 2>/dev/null
+      (umask 077 && printf '%s %s ERROR launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S,000')" "$$" "$1" \
+        >>"$log_file") 2>/dev/null
     }
 
     delay=2
@@ -93,7 +98,7 @@ case "$command_name" in
       if [ "$status" -ne 0 ]; then
         if [ -n "$errors" ] && [ -s "$errors" ]; then
           log_error "the listener exited with status $status; the last of its stderr:"
-          tail -n 40 "$errors" | sed 's/^/    /' >>"$log_file" 2>/dev/null
+          tail -n 40 "$errors" | (umask 077 && sed 's/^/    /' >>"$log_file") 2>/dev/null
         else
           log_error "the listener exited with status $status"
         fi
