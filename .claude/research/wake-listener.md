@@ -235,20 +235,34 @@ saw. So the design adds a real lock, nested under the existing one:
 
 - **`mic.lock` keeps its meaning**: the session that owns the microphone,
   held from before `_serve` until the listener exits, paused or not. The wake
-  listener never holds it; its only contact is I2's non-blocking probe, taken
-  and released at once, before a launch. That is what lets the paused holder stay "the
-  session that had the lock before `ears pause`".
+  listener never holds it; its only contact is I2's non-blocking probe,
+  taken and released at once, before a launch. That is what lets the paused
+  holder stay "the session that had the lock before `ears pause`".
 - **`run/mic-open.lock` (new, `FileLock`) is the device**: whoever has the
   device open holds it, and nobody opens the device without it. Lock order is
   `mic.lock` then `mic-open.lock`; the wake listener takes only the second.
   Like `mic.lock`, the kernel releases it however its holder dies.
-- **The listener takes it in `GuardedSource.open()`** and releases it in
-  `close()`, after the device is closed and the pill is down, so every open
-  path in `_capture` is covered without touching the capture loop or the
-  signal handler. Before trying, it writes `run/mic-want` with its pid and
-  waits up to 2 s, retrying every 50 ms; it removes `mic-want` once it has the
-  lock. If the 2 s run out, `open()` raises `SourceError`, which `_capture`
-  already turns into `error` and a retry.
+- **`audio.MicSource` takes it, not `GuardedSource`.** `_serve` builds an
+  `Indicator` only when its mode is not `off` (`listen.py` L307) and wraps
+  `MicSource` in `GuardedSource` only when it has one (L345-346), so with
+  `indicator = off` the listener opens the device without passing through
+  `GuardedSource`; `ears doctor --mic-test` builds a bare `MicSource` too
+  (`cli.py` L593). So the lock lives in `MicSource`: `claim()` takes it
+  (idempotent), `open()` calls `claim()` before it opens the stream, and
+  `close()` releases it after the stream is closed. `GuardedSource.open()`
+  calls `inner.claim()` before `show()`, so the pill never waits on the lock,
+  and its `close()` releases after `hide()`. Every live capture path (listener
+  with the indicator on or off, wake listener, doctor) is covered, without
+  touching the capture loop or the signal handler. Before trying, `claim()`
+  writes `run/mic-want` with its pid and waits up to 2 s, retrying every 50
+  ms; it removes `mic-want` once it has the lock. If the 2 s run out, it
+  raises `SourceError`, which `_capture` already turns into `error` and a
+  retry, and doctor reports.
+- **Scope of the guarantee.** It is device-wide in that there is one lock
+  whatever `device` names, so two Donna processes can never hold different
+  inputs open at once. It covers only processes that open the microphone
+  through `audio.MicSource` with the same `DONNA_HOME`; other apps (a call,
+  a dictation tool) are not excluded, and do not need to be.
 - **The wake listener yields.** It opens the device only after a
   non-blocking acquire of `mic-open.lock` succeeds and no `mic-want` names a
   live pid. While open, it checks `mic-want` between frames (every 100 ms at
@@ -264,10 +278,12 @@ saw. So the design adds a real lock, nested under the existing one:
 
 **How the race is tested** (no microphone, §6): a stand-in device that
 appends `open`/`close` with `time.monotonic_ns()` and the pid to a shared
-file. In both processes it replaces `audio.MicSource` (`--input-file` would
-bypass `GuardedSource`, which `_serve` applies only to `MicSource`) and is
-wrapped by the real `GuardedSource` with a stand-in widget (the test sets
-the indicator mode, since `indicator.mode` is `off` off macOS). A real `ears
+file. In both processes it replaces the `sounddevice` module under the real
+`audio.MicSource`, so the real lock is exercised (`--input-file` would bypass
+`MicSource` altogether). The test runs twice: with `indicator = off`, where
+`_serve` uses the bare `MicSource`, and with the mode set to `on` and a
+stand-in widget around it in the real `GuardedSource` (the test sets the
+mode, since `indicator.mode` is `off` off macOS). A real `ears
 listen` holder and the wake listener run as separate processes in a private
 `DONNA_HOME`, while the test toggles `paused` 200 times at random intervals
 between 0 and 0.5 s, sometimes by `ears resume`, sometimes by the stand-in
@@ -286,6 +302,7 @@ Each row is a review finding turned into a rule; the test is part of §6.
 | I1 | A listener state file is an advisory snapshot. It may show a holder that has released `mic.lock`, or no holder while one holds it (§2). No action is taken on a row alone. | Unit, with a stand-in listener frozen by `SIGSTOP` (a) after taking `mic.lock`, before writing `starting`, and (b) after releasing it, before unlinking its `paused` file: the phrase launches nothing in (a) and changes no `control.json` in (b). |
 | I2 | "No listener file" alone never launches. A launch needs every check of §5.1 at the moment of the phrase, and the owner's agreement (`wake_launch`); otherwise nothing happens and the reason is logged. | Unit, with stand-in processes and a stand-in `ps`: no listener file but (i) a live `claude` with no listener, (ii) `mic.lock` held by a listener that has not written `starting`, (iii) a standby that appears between the two reads, (iv) `wake_launch = false`: the launcher stand-in is never called. All checks pass: called once. |
 | I3 | Resume is bound to the holder that was paused. The wake listener writes `run/wake-resume.json` (`pid`, `session_id`, `created_at`) atomically and nothing else. Only a listener in `_capture` that holds `mic.lock` acts on it, on its 0.3 s control tick: it claims the file by `os.rename` to a private name (so it is applied once), and if `pid` and `session_id` are its own and the request is under 2 s old, it calls `write_control(paused=False)` itself. Any other listener deletes it unapplied. Holding `mic.lock`, the holder cannot be replaced while it writes. Not in the signal handler. | Integration, private `DONNA_HOME`: holder A paused; the wake listener reads the table and, after detection but before writing the request (a test hook holds it there), A is killed and a successor B takes `mic.lock` and initialises `control.json`. Then the request is written. Pass: B's `control.json` is byte-for-byte unchanged, the request is gone within 1 s, the wake log has `resume target gone`, and nothing is launched. Plus: an expired request and one naming the right pid but another `session_id` are both dropped. Run the listener lifecycle tests too (CLAUDE.md). |
+| I4 | No Donna process opens an input stream without holding `mic-open.lock`, on every live capture path, indicator on or off. The lock is taken in `MicSource`, below `GuardedSource`. | The §4.2 race test, run with `indicator = off` (bare `MicSource`) and `on` (`GuardedSource`); plus a unit test that `ears doctor --mic-test` with the stand-in `sounddevice` waits on `mic-want`, the wake listener yields, and the two open intervals do not overlap. |
 
 ## 5. Proposed answers to what is still open (owner to confirm)
 
@@ -321,8 +338,8 @@ files; no agent, test or hook opens a real microphone for this work.
 
 - **The wake listener takes `--input-file`**, like `ears listen`, and builds
   an `audio.FileSource` from it instead of `audio.MicSource`. The tests'
-  fixture replaces `audio.MicSource` with a stand-in that fails the test if
-  it is constructed, so a wrong branch cannot reach the device; only the
+  fixture replaces `sounddevice` with a stand-in that fails the test if a
+  stream is created, so a wrong branch cannot reach the device; only the
   race test (§4.2) installs its recording stand-in device in its place.
 - **The one live check is the owner's.** Whether launchd's process gets the
   microphone (§4) is a manual check the owner runs on the Mac when they
@@ -375,7 +392,7 @@ files; no agent, test or hook opens a real microphone for this work.
 1. Ask the owner to run the `--mic-check` from a LaunchAgent on the Mac (§4,
    permission risk; §6: the owner runs it, not an agent).
 2. Run the bake-off from files: sherpa-onnx first, openWakeWord only if needed.
-3. `mic-open.lock` and `mic-want` in `GuardedSource`, with the race test
+3. `mic-open.lock` and `mic-want` in `audio.MicSource`, with the race test
    (§4.2); then the listener's lifecycle tests, as CLAUDE.md requires.
 4. Wake service: the state table, GuardedSource, resume, log. TDD with the
    scenarios in §6.
