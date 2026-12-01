@@ -71,6 +71,34 @@ def test_the_listener_runs_with_the_dependencies_the_tests_run_with():
     assert inline["requires-python"] == project["requires-python"]
 
 
+def python_is_allowed(requires_python, version):
+    """Enough of PEP 440 for the plain `>=X.Y,<X.Y` bounds used here."""
+    import operator
+
+    compare = {">=": operator.ge, ">": operator.gt, "<=": operator.le, "<": operator.lt}
+    wanted = tuple(int(part) for part in version.split("."))
+    for clause in requires_python.split(","):
+        op, bound = re.fullmatch(r"\s*(>=|>|<=|<)\s*([\d.]+)\s*", clause).groups()
+        if not compare[op](wanted, tuple(int(part) for part in bound.split("."))):
+            return False
+    return True
+
+
+def test_the_listener_never_picks_a_python_onnxruntime_has_no_wheels_for():
+    """uv picks the default python3 when the header allows it. onnxruntime
+    ships wheels for a new CPython months after its release, and until then
+    the listener cannot even resolve its dependencies: after Homebrew moved
+    python3 to 3.15 it crash-looped and left the session deaf (issue #4).
+    The cap makes uv choose another installed Python. Raise it once
+    onnxruntime publishes wheels for the next version."""
+    script = (PLUGIN / "lib" / "ears.py").read_text()
+    block = re.search(r"^# /// script\n(.*?)^# ///$", script, re.S | re.M).group(1)
+    allowed = tomllib.loads("\n".join(line[2:] for line in block.splitlines()))["requires-python"]
+    for supported in ("3.11", "3.12", "3.13", "3.14"):
+        assert python_is_allowed(allowed, supported), supported
+    assert not python_is_allowed(allowed, "3.15")  # onnxruntime has no cp315 wheels
+
+
 def inline_dependencies(script):
     text = (PLUGIN / "lib" / script).read_text()
     block = re.search(r"^# /// script\n(.*?)^# ///$", text, re.S | re.M).group(1)

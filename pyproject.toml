@@ -3,7 +3,7 @@ name = "donna"
 version = "1.1.0"
 description = "Ambient voice for Claude Code: live microphone transcripts pushed into the session"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 # Keep in step with the inline dependency list at the top of plugin/lib/ears.py,
 # which is what the listener actually runs with (tests/test_plugin_layout.py checks).
 dependencies = [
