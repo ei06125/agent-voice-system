@@ -45,7 +45,8 @@ start a new session"; do not build from it.
   replace (`config.py` L216-221), so the holder can change between the wake
   listener's check and its write, and a successor's `_serve` may have just
   initialised `control.json` (`listen.py` L297-304). The wake listener
-  instead leaves a request that only the paused holder itself applies (I3).
+  instead leaves a request that only the paused holder itself applies (§4.3,
+  I3).
 - **State files are advisory snapshots, not proof of who holds the lock.**
   Only the process holding `mic.lock` reaches `_serve`/`_capture`, which
   write `starting`, `listening`, `paused` or `error`, but the file lags the
@@ -388,8 +389,8 @@ files; no agent, test or hook opens a real microphone for this work.
      in §4.3.
   5. Fail closed, for each of `indicator` = `off`, `on`, `require`: with a
      stand-in widget that never acknowledges `on`, the stand-in device is
-     never opened; with one that dies while open, I5's tests.
-  6. The device-lock race test of §4.2.
+     never opened; with one that dies while open, the tests of I5 (§4.3).
+  6. The device-lock race test of §4.2, and the tests of I1-I5 (§4.3).
   7. One test per row of §4.1, built from state files written into the
      private `DONNA_HOME` (live pids from stand-in processes): a holder in
      `error`, attended `standby` with no holder, and a dead `claude_pid` each
