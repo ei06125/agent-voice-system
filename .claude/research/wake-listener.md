@@ -86,8 +86,8 @@ start a new session"; do not build from it.
 - "I love you" is common speech, so the spotter must need the whole phrase.
   For sherpa-onnx, the keyword is one token sequence and partial paths should
   not trigger (**verify**: not stated upstream; the near-miss set in §6
-  measures it). For openWakeWord, the negative set must contain "I love you", "I
-  love you too" and "three thousand" on their own.
+  measures it). For openWakeWord, the negative set must contain "I love
+  you", "I love you too" and "three thousand" on their own.
 - The phrase is long: about seven syllables, ~1.5 s. A long phrase helps
   against false accepts. **Verify** that openWakeWord's fixed input window
   covers all of it.
@@ -98,10 +98,10 @@ start a new session"; do not build from it.
 
 **Try the sherpa-onnx keyword spotter first.** It needs no training, data or
 GPU. The phrase can be changed without retraining, which matters because it
-has already changed twice ("Oh my god, Donna", then "Hey Luna"). It has an
+has already changed twice ("Oh my god, Donna", then "Hey Luna"). It has a
 small English model (3.3 M parameters; its always-on CPU and memory are
-**verify**, measured in §6), the runtime licence is clean,
-and the project already depends on sherpa's model releases.
+**verify**, measured in §6), the runtime licence is clean, and the project
+already depends on sherpa's model releases.
 
 Keep openWakeWord as the fallback, run as bare ONNX graphs on our own
 onnxruntime, for the case where sherpa misses the targets in §6 and tuning its
@@ -134,7 +134,6 @@ login ─► wake service (LaunchAgent, KeepAlive)
   the voice server, so `sherpa-onnx` never enters `ears.py`'s environment
   (which `tests/test_plugin_layout.py` pins to `pyproject.toml`) and nothing
   from Kokoro or PyTorch enters its own, per CLAUDE.md.
-
 - **No pill, no microphone, whatever `indicator` says.** Today
   `GuardedSource.open()` opens the device even when `Indicator.show()` fails,
   unless `indicator` is `require` (`indicator.py` L296-301); `ears listen`
@@ -154,13 +153,14 @@ login ─► wake service (LaunchAgent, KeepAlive)
   because the wake listener is not a monitor and has no event stream. The log
   gets only `wake: detected action=resume|launch` (plus a score where the
   backend has one; sherpa-onnx's `KeywordResult` has none) and lifecycle
-  lines, never the keyword text. The spotter's only output is the keyword or nothing, so other speech
-  never becomes text at all. That covers scenario 2.
+  lines, never the keyword text. The spotter's only output is the keyword or
+  nothing, so other speech never becomes text at all. That covers scenario 2.
 - **Scenario 3: the phrase while ears is on.** The wake listener's mic is
   closed then, so `ears listen` hears the phrase. `textfilter` gets a rule that
   drops an utterance that is only the key phrase (with "3000" in words or
   digits) before it is batched. It reads the phrase from the same
-  configuration as the spotter, so changing the phrase changes both. Ears stays on and nothing reaches the model.
+  configuration as the spotter, so changing the phrase changes both. Ears
+  stays on and nothing reaches the model.
 - **Launching a session.** Run `tmux new-session -d -s donna-<time> 'claude
   --model haiku'`, then open Warp attached to it through a Warp launch
   configuration (**verify** the mechanism: a `warp://launch/...` URI or `open
@@ -245,16 +245,19 @@ saw. So the design adds a real lock, nested under the existing one:
 
 **How the race is tested** (no microphone, §6): a stand-in device that
 appends `open`/`close` with `time.monotonic_ns()` and the pid to a shared
-file, wrapped by the real `GuardedSource` with a stand-in widget. A real
-`ears listen --input-file` holder and the wake listener run as separate
-processes in a private `DONNA_HOME`, while the test toggles `paused` 200
-times at random intervals between 0 and 0.5 s, sometimes by `ears
-resume`, sometimes by the stand-in phrase, and kills the wake listener
-with `SIGKILL` once. Pass: the open intervals never overlap, the holder is
+file. In both processes it replaces `audio.MicSource` (`--input-file` would
+bypass `GuardedSource`, which `_serve` applies only to `MicSource`) and is
+wrapped by the real `GuardedSource` with a stand-in widget (the test sets
+the indicator mode, since `indicator.mode` is `off` off macOS). A real `ears
+listen` holder and the wake listener run as separate processes in a private
+`DONNA_HOME`, while the test toggles `paused` 200 times at random intervals
+between 0 and 0.5 s, sometimes by `ears resume`, sometimes by the stand-in
+phrase, and kills the wake listener with `SIGKILL` once. Pass: the open intervals never overlap, the holder is
 `listening` within 0.5 s of every resume, and a killed wake listener never
 keeps the holder off the device. A unit test covers the 2 s timeout with a
 wake listener frozen by `SIGSTOP`: the holder reports `error` and does not
 open.
+
 ## 5. Proposed answers to what is still open (owner to confirm)
 
 1. **A Claude session that has no listener file** (plugin not enabled, `ears
@@ -280,22 +283,21 @@ files; no agent, test or hook opens a real microphone for this work.
 - **The wake listener takes `--input-file`**, like `ears listen`, and builds
   an `audio.FileSource` from it instead of `audio.MicSource`. The tests'
   fixture replaces `audio.MicSource` with a stand-in that fails the test if
-  it is constructed, so a wrong branch cannot reach the device.
+  it is constructed, so a wrong branch cannot reach the device; only the
+  race test (§4.2) installs its recording stand-in device in its place.
 - **The one live check is the owner's.** Whether launchd's process gets the
   microphone (§4) is a manual check the owner runs on the Mac when they
   choose, like `ears doctor --mic-test`: a `--mic-check` that opens the
   device for 2 s with the pill up, reports granted or denied, and keeps no
   audio. Agents only prepare it and ask; it is never in the test suite, the
   pre-commit hook or the bake-off.
-
 - **Bake-off corpus.** For positives, `say -v <voice> -o` the phrase with every
   installed English macOS voice, at several rates, mixed with noise at 5-10
   dB, plus a few owner recordings when the owner offers them. For negatives,
-  a few hours of public speech corpora and media, never recordings made in the
-  house, plus the near-misses: "I love
-  you", "I love you too", "three thousand", "I love you three times", "I love
-  you so much". The corpus lives in the test-asset cache
-  (`DONNA_TEST_ASSETS`, pinned by sha256) and is never committed. Owner
+  a few hours of public speech corpora and media, never recordings made in
+  the house, plus the near-misses: "I love you", "I love you too", "three
+  thousand", "I love you three times", "I love you so much". The corpus
+  lives in the test-asset cache (`DONNA_TEST_ASSETS`, pinned by sha256) and is never committed. Owner
   recordings are biometric and private like transcripts: they stay in a local
   directory with mode 0700 under `DONNA_HOME`, appear in no committed manifest,
   are never fetched or uploaded, and the tests that use them skip when they
