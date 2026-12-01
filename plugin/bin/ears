@@ -58,22 +58,26 @@ case "$command_name" in
     # When uv cannot build the environment (no wheels for this Python, say),
     # Python never starts, so the listener's own logger never runs and the
     # error would only reach the monitor's stderr. Keep each run's stderr in
-    # a file, replay it to stderr when the run ends, and copy its tail into
-    # the log when the run failed. The listener writes nothing that was said
-    # to stderr: its own crashes go to the log, whisper-server's output to
-    # whisper-server.log.
+    # a file and replay it to stderr when the run ends. When the run failed
+    # before the listener started, copy its tail into the log: that is uv's
+    # or the interpreter's output. Once the listener has started, its stderr
+    # may carry anything a library or a traceback prints, and nothing that
+    # was said may reach the log, so then only the exit status is logged.
+    # lib/ears.py creates $start_marker as its very first action, before it
+    # imports any of the listener's code; that file is the boundary.
     ears_dir="${DONNA_HOME:-$HOME/.donna}/ears"
     log_file="$ears_dir/ears.log"
     # One capture file per launcher, like run/listener-<pid>.json: several
     # sessions may run a listener against the same DONNA_HOME at once.
     errors="$ears_dir/run/listener-$$.stderr"
+    start_marker="$ears_dir/run/listener-$$.started"
     # This runs before the listener's config.ensure_dirs(), which makes the
     # state tree readable by the user only (0700) but does not tighten
     # directories that already exist. So create the tree, and every file
     # written here, under umask 077, in subshells so that uv and the listener
     # keep the inherited umask.
     (umask 077 && mkdir -p "$ears_dir/run" && : >"$errors") 2>/dev/null || errors=""
-    trap '[ -n "$errors" ] && rm -f "$errors"' EXIT
+    trap '[ -n "$errors" ] && rm -f "$errors" "$start_marker"' EXIT
     log_error() {
       [ -n "$errors" ] || return 0
       (umask 077 && printf '%s %s ERROR launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S,000')" "$$" "$1" \
@@ -85,7 +89,8 @@ case "$command_name" in
     while :; do
       started=$(date +%s)
       if [ -n "$errors" ]; then
-        "$UV" run --quiet --script "$SCRIPT" "$@" 2>"$errors" &
+        rm -f "$start_marker"
+        DONNA_EARS_STARTED="$start_marker" "$UV" run --quiet --script "$SCRIPT" "$@" 2>"$errors" &
       else
         "$UV" run --quiet --script "$SCRIPT" "$@" &
       fi
@@ -99,8 +104,10 @@ case "$command_name" in
 
       [ "$stopping" -eq 1 ] && exit 0
       if [ "$status" -ne 0 ]; then
-        if [ -n "$errors" ] && [ -s "$errors" ]; then
-          log_error "the listener exited with status $status; the last of its stderr:"
+        if [ -n "$errors" ] && [ -e "$start_marker" ]; then
+          log_error "the listener started, then exited with status $status (stderr not logged)"
+        elif [ -n "$errors" ] && [ -s "$errors" ]; then
+          log_error "the listener exited with status $status before starting; its stderr:"
           tail -n 40 "$errors" | (umask 077 && sed 's/^/    /' >>"$log_file") 2>/dev/null
         else
           log_error "the listener exited with status $status"

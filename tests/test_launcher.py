@@ -1,9 +1,13 @@
 """bin/ears runs the listener under uv. When uv itself fails (it cannot
 resolve the dependencies, say), Python never starts and the listener's own
 logger never runs, so the launcher has to put uv's error in ears.log: that
-log should be enough to diagnose a deaf session (issue #4)."""
+log should be enough to diagnose a deaf session (issue #4). Once the listener
+has started, its stderr may carry what was said, so none of it may reach the
+log (CLAUDE.md)."""
 
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -11,6 +15,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 LAUNCHER = REPO / "plugin" / "bin" / "ears"
+
+ENTRY_POINT = REPO / "plugin" / "lib" / "ears.py"
+SECRET = "SECRET-SPOKEN-WORDS turn off the alarm"
 
 UV_ERROR = (
     "error: No solution found when resolving script dependencies\n"
@@ -43,10 +50,21 @@ def run_listen_with_stand_in_uv(tmp_path: Path, uv_body: str) -> tuple:
     return result, (log.read_text() if log.exists() else "")
 
 
+def stand_in_listener(tmp_path: Path, cli_body: str) -> Path:
+    """The real entry point next to a stand-in donna_ears package, so a test
+    can see what lib/ears.py does before any of the listener's code runs."""
+    lib = tmp_path / "lib"
+    (lib / "donna_ears").mkdir(parents=True)
+    shutil.copy2(ENTRY_POINT, lib / "ears.py")
+    (lib / "donna_ears" / "__init__.py").write_text("")
+    (lib / "donna_ears" / "cli.py").write_text(cli_body)
+    return lib / "ears.py"
+
+
 def test_a_uv_failure_is_written_to_the_log(tmp_path):
     stand_in = f"cat >&2 <<'EOF'\n{UV_ERROR}\nEOF\nexit 1\n"
     result, log = run_listen_with_stand_in_uv(tmp_path, stand_in)
-    assert "listener exited with status 1" in log
+    assert "listener exited with status 1 before starting" in log
     assert "No solution found when resolving script dependencies" in log
     assert "no wheels with a matching Python ABI tag" in log
     # Still on stderr as before, and never on stdout, which wakes the model.
@@ -130,3 +148,74 @@ def test_concurrent_launchers_keep_their_own_stderr(tmp_path):
     for tag in ("A", "B"):
         assert f"{tag} first" in log and f"{tag} second" in log
     assert not list((home / "ears" / "run").glob("*.stderr"))
+
+
+def test_stderr_from_a_started_listener_never_reaches_the_log(tmp_path):
+    """Hypothesis from review: anything the listener's Python process writes
+    to stderr (a traceback quoting a transcript, say) is copied into ears.log.
+    The run goes through the real lib/ears.py, so the boundary under test is
+    the one the listener uses."""
+    seen = tmp_path / "seen"
+    script = stand_in_listener(
+        tmp_path,
+        "import os, sys\n"
+        "def main():\n"
+        "    run = os.path.join(os.environ['DONNA_HOME'], 'ears', 'run')\n"
+        f"    with open({str(seen)!r}, 'w') as seen:\n"
+        "        for name in os.listdir(run):\n"
+        "            mode = os.stat(os.path.join(run, name)).st_mode & 0o777\n"
+        "            seen.write(f'{name} {mode:o}\\n')\n"
+        f"    sys.stderr.write({SECRET!r} + '\\n')\n"
+        "    raise RuntimeError(" + repr(SECRET) + ")\n",
+    )
+    stand_in = f"exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"${{@:5}}\"\n"
+    result, log = run_listen_with_stand_in_uv(tmp_path, stand_in)
+    assert result.returncode == 0  # the owning session is gone
+    assert "listener started, then exited with status 1" in log
+    assert "SECRET" not in log
+    # Still forwarded to the monitor's stderr, which is not persisted.
+    assert SECRET in result.stderr
+    assert result.stdout == ""
+    # The marker was in the launcher's run directory while the listener ran.
+    assert any(
+        line.startswith("listener-") and line.endswith(".started 600")
+        for line in seen.read_text().splitlines()
+    ), seen.read_text()
+    run = tmp_path / "donna" / "ears" / "run"
+    assert not list(run.glob("*.started")) and not list(run.glob("*.stderr"))
+
+
+def test_the_start_marker_comes_before_any_listener_code(tmp_path):
+    marker = tmp_path / "started"
+    imported = tmp_path / "imported"
+    script = stand_in_listener(
+        tmp_path,
+        f"open({str(imported)!r}, 'w').close()\nraise ImportError('listener code ran')\n",
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EARS_")}
+    env["DONNA_EARS_STARTED"] = str(marker)
+    result = subprocess.run(
+        [sys.executable, str(script), "listen"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        umask=0o022,
+    )
+    assert result.returncode != 0 and "listener code ran" in result.stderr
+    assert marker.exists() and imported.exists()
+    assert marker.stat().st_mode & 0o077 == 0
+
+    # Without a place to write the marker, the listener does not run at all.
+    imported.unlink()
+    env["DONNA_EARS_STARTED"] = str(tmp_path / "missing" / "started")
+    result = subprocess.run(
+        [sys.executable, str(script), "listen"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert "cannot record that the listener started" in result.stderr
+    assert not imported.exists()
