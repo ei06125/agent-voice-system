@@ -153,12 +153,21 @@ login ─► wake service (LaunchAgent, KeepAlive)
   makes the default `on` tolerable by shouting into its session and checking
   `ensure()` every 2 s. The wake listener has no session to shout into, so it
   always fails closed: its `Indicator` is built with `required=True`
-  regardless of the configured mode, it opens only through `GuardedSource`,
-  and it calls `ensure()` every second while open and closes the device
-  (releasing `mic-open.lock`) the moment that fails. If `indicator` is `off`,
+  regardless of the configured mode, and it opens only through
+  `GuardedSource`. It never calls `ensure()` with the device open:
+  `ensure()` calls `show()` when the widget has died (`indicator.py`
+  L265-272), and `show()` can wait for two 3 s acknowledgements
+  (`ACK_TIMEOUT_S`, L39; L233-252), all with the microphone open. Instead,
+  between frames (every 100 ms at most) it checks a new non-blocking
+  `Indicator.alive()` (shown, and the widget process has not exited; no
+  I/O), and when that is false it closes the device and releases
+  `mic-open.lock` first, then tries to bring the pill back with the device
+  closed, and reopens only through `GuardedSource.open()` once `show()` is
+  acknowledged (I5). If `indicator` is `off`,
   or the platform has no pill (`indicator.mode` returns `off` off macOS), the
-  wake listener never opens the microphone and logs why once. This needs two
-  small changes to `Indicator`: a `required` override, and the pill text,
+  wake listener never opens the microphone and logs why once. This needs three
+  small changes to `Indicator`: a `required` override, `alive()`, and the
+  pill text,
   which is hard-coded to "<title> · mic on" (L197), so that it can read
   "<title> · waiting for the phrase".
 - **Nothing that is heard is kept.** Audio stays in a rolling buffer of a few
@@ -244,7 +253,7 @@ saw. So the design adds a real lock, nested under the existing one:
   Like `mic.lock`, the kernel releases it however its holder dies.
 - **`audio.MicSource` takes it, not `GuardedSource`.** `_serve` builds an
   `Indicator` only when its mode is not `off` (`listen.py` L307) and wraps
-  `MicSource` in `GuardedSource` only when it has one (L345-346), so with
+  `MicSource` in `GuardedSource` only when it has one (L344-346), so with
   `indicator = off` the listener opens the device without passing through
   `GuardedSource`; `ears doctor --mic-test` builds a bare `MicSource` too
   (`cli.py` L593). So the lock lives in `MicSource`: `claim()` takes it
@@ -303,6 +312,7 @@ Each row is a review finding turned into a rule; the test is part of §6.
 | I2 | "No listener file" alone never launches. A launch needs every check of §5.1 at the moment of the phrase, and the owner's agreement (`wake_launch`); otherwise nothing happens and the reason is logged. | Unit, with stand-in processes and a stand-in `ps`: no listener file but (i) a live `claude` with no listener, (ii) `mic.lock` held by a listener that has not written `starting`, (iii) a standby that appears between the two reads, (iv) `wake_launch = false`: the launcher stand-in is never called. All checks pass: called once. |
 | I3 | Resume is bound to the holder that was paused. The wake listener writes `run/wake-resume.json` (`pid`, `session_id`, `created_at`) atomically and nothing else. Only a listener in `_capture` that holds `mic.lock` acts on it, on its 0.3 s control tick: it claims the file by `os.rename` to a private name (so it is applied once), and if `pid` and `session_id` are its own and the request is under 2 s old, it calls `write_control(paused=False)` itself. Any other listener deletes it unapplied. Holding `mic.lock`, the holder cannot be replaced while it writes. Not in the signal handler. | Integration, private `DONNA_HOME`: holder A paused; the wake listener reads the table and, after detection but before writing the request (a test hook holds it there), A is killed and a successor B takes `mic.lock` and initialises `control.json`. Then the request is written. Pass: B's `control.json` is byte-for-byte unchanged, the request is gone within 1 s, the wake log has `resume target gone`, and nothing is launched. Plus: an expired request and one naming the right pid but another `session_id` are both dropped. Run the listener lifecycle tests too (CLAUDE.md). |
 | I4 | No Donna process opens an input stream without holding `mic-open.lock`, on every live capture path, indicator on or off. The lock is taken in `MicSource`, below `GuardedSource`. | The §4.2 race test, run with `indicator = off` (bare `MicSource`) and `on` (`GuardedSource`); plus a unit test that `ears doctor --mic-test` with the stand-in `sounddevice` waits on `mic-want`, the wake listener yields, and the two open intervals do not overlap. |
+| I5 | On indicator loss the device closes before any attempt to restore the pill. Deadline: stream closed and `mic-open.lock` released within 0.5 s of the widget's death, whatever recovery takes. Reopen only after a confirmed `show()`. | Stand-in widget and stand-in `sounddevice`, `indicator` = `on` and `require`: (a) delayed recovery: the widget dies while open and its replacement acknowledges `on` only after 5 s; the device is closed within 0.5 s of the death, stays closed until the acknowledgement, then reopens. (b) permanent failure: the replacement never acknowledges; the device is closed within 0.5 s and not reopened in 20 s, and the log says why once. |
 
 ## 5. Proposed answers to what is still open (owner to confirm)
 
@@ -374,8 +384,7 @@ files; no agent, test or hook opens a real microphone for this work.
      in §4.3.
   5. Fail closed, for each of `indicator` = `off`, `on`, `require`: with a
      stand-in widget that never acknowledges `on`, the stand-in device is
-     never opened; with one that dies while open, the device is closed and
-     `mic-open.lock` released within 1 s.
+     never opened; with one that dies while open, I5's tests.
   6. The device-lock race test of §4.2.
   7. One test per row of §4.1, built from state files written into the
      private `DONNA_HOME` (live pids from stand-in processes): a holder in
