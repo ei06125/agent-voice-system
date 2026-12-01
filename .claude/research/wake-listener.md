@@ -42,15 +42,22 @@ start a new session"; do not build from it.
   one. `control.json` is the switch it reads every 0.3 s, and it records that
   holder's session id. Resuming it by voice is the same thing `ears resume`
   does: `config.write_control(paused=False)`.
-- **Who holds the lock is visible from state files alone.** `mic.lock` cannot
-  be queried without trying to take it, but only the process that holds it
-  reaches `_serve`/`_capture`, and only they write `starting`, `listening`,
-  `paused` or `error`. `cli._active` counts exactly those four as "the
-  listener that holds the microphone". The other live states are both
-  `standby`: `detail="another session holds the microphone"` (attended,
-  retrying `mic.lock` every 2.0 s, `run` L256-262) and `detail="unattended
-  session"` (never takes the lock, L252). `config.listeners()` returns live
-  listeners and removes files dead ones left.
+- **State files are advisory snapshots, not proof of who holds the lock.**
+  Only the process holding `mic.lock` reaches `_serve`/`_capture`, which
+  write `starting`, `listening`, `paused` or `error`, but the file lags the
+  lock both ways: `run` takes the lock (L256) before `_serve` publishes
+  `starting` (L305, after a `control.json` write), and `run`'s `finally`
+  releases the lock (L270) before it unlinks the state file (L272).
+  `config.listeners()` (`config.py` L253) only checks that each file's `pid`
+  is alive, and `cli._active` (`cli.py` L137) returns the first file in one
+  of those four states; neither looks at the lock. So a row can show a
+  holder that has just let go, or no holder while one already holds it. The
+  wake listener uses the table only to decide whether to arm (§4.1); every
+  action it takes is validated by the holder itself (§4.3, I3) or needs more
+  evidence (I2). The other live states are both `standby`:
+  `detail="another session holds the microphone"` (attended, retrying
+  `mic.lock` every 2.0 s, `run` L256-262) and `detail="unattended session"`
+  (never takes the lock, L252).
 - **`error` is a lock holder, not a leftover.** `_capture` writes it when
   `source.open()` fails (L419-428) and keeps retrying with backoff up to 30 s,
   still holding the lock. A fatal error (`_fatal`, L283-291) also writes
@@ -188,9 +195,13 @@ login ─► wake service (LaunchAgent, KeepAlive)
 **Definition.** A Claude session is running when `config.listeners()`
 returns at least one listener that is attended (not `standby` with
 `detail="unattended session"`) and whose `claude_pid` is alive
-(`config.pid_alive`). This is the only view of Claude sessions the code has:
-each listener records `claude_pid` from `CLAUDE_PID`, and its watchdog stops
-it within about 1 s of that process dying (`listen.py` `_watchdog`). Under
+(`config.pid_alive`). This is the only view of Claude sessions the code has,
+and it is approximate: a listener records `claude_pid` from `CLAUDE_PID`, but
+falls back to its parent's pid when that is unset, and `session_id` falls back
+to `manual-<pid>` (`listen.py` L109-110, written at L150-151), so a hand-started
+`ears listen` looks like a session. Its watchdog stops it within about 1 s of
+`claude_pid` dying (`listen.py` `_watchdog`). The table is a snapshot (§2),
+not a lock query. Under
 `claude -p` monitors do not run and `CLAUDE_CODE_SESSION_ATTENDED=0`, so such
 runs never count. The approximation is that a Claude session with no listener
 file (plugin disabled, `ears stop`, fatal exit) is invisible; §5.1 asks the
@@ -257,6 +268,14 @@ phrase, and kills the wake listener with `SIGKILL` once. Pass: the open interval
 keeps the holder off the device. A unit test covers the 2 s timeout with a
 wake listener frozen by `SIGSTOP`: the holder reports `error` and does not
 open.
+
+### 4.3 Invariants the implementation must hold
+
+Each row is a review finding turned into a rule; the test is part of §6.
+
+| # | Invariant | Test |
+| --- | --- | --- |
+| I1 | A listener state file is an advisory snapshot. It may show a holder that has released `mic.lock`, or no holder while one holds it (§2). No action is taken on a row alone. | Unit, with a stand-in listener frozen by `SIGSTOP` (a) after taking `mic.lock`, before writing `starting`, and (b) after releasing it, before unlinking its `paused` file: the phrase launches nothing in (a) and changes no `control.json` in (b). |
 
 ## 5. Proposed answers to what is still open (owner to confirm)
 
