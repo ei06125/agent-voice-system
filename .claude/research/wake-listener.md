@@ -294,11 +294,15 @@ file. In both processes it replaces the `sounddevice` module under the real
 stand-in widget around it in the real `GuardedSource` (the test sets the
 mode, since `indicator.mode` is `off` off macOS). A real `ears
 listen` holder and the wake listener run as separate processes in a private
-`DONNA_HOME`, while the test toggles `paused` 200 times at random intervals
-between 0 and 0.5 s, sometimes by `ears resume`, sometimes by the stand-in
-phrase, and kills the wake listener with `SIGKILL` once. Pass: the open intervals never overlap, the holder is
-`listening` within 0.5 s of every resume, and a killed wake listener never
-keeps the holder off the device. A unit test covers the 2 s timeout with a
+`DONNA_HOME`. First a synchronized pass: 50 cycles, each waiting until the
+holder's state is `paused` and the wake listener's device is open before
+issuing a resume (alternately `ears resume` and the stand-in phrase), so
+every handoff is exercised. Then a stress pass: `paused` toggled 200 times
+at random intervals between 0 and 0.5 s (some pauses may be missed by the
+0.3 s control poll; that is the point), with the wake listener killed by
+`SIGKILL` once. Pass, in both: the open intervals never overlap, the holder
+is `listening` within 0.5 s of every synchronized resume, and a killed wake
+listener never keeps the holder off the device. A unit test covers the 2 s timeout with a
 wake listener frozen by `SIGSTOP`: the holder reports `error` and does not
 open.
 
