@@ -122,14 +122,15 @@ The choice is made by the bake-off in §6, not by this table.
 login ─► wake service (LaunchAgent, KeepAlive)
            │ every 0.5 s: config.listeners() ─► state table §4.1
            │
-           ├─ ARMED (holder paused, or no session) and mic-open.lock free
+           ├─ ARMED (holder paused; or no session, see I2) and mic-open.lock free
            │  and no live mic-want ─► take mic-open.lock, open the mic (§4.2)
            │       16 kHz mono ─► (Silero VAD gate) ─► keyword spotter
            │                                           │ "I love you 3000"
            │                                           ▼
            │       close own microphone, release mic-open.lock, then act:
            │         • holder paused ─► write_control(paused=False)
-           │         • no session    ─► start Warp + tmux + `claude --model haiku`
+           │         • no session    ─► launch, only if I2 holds and the owner
+           │                             agreed (§5.1); else log and do nothing
            │
            └─ any other state ─► microphone CLOSED, idle
 ```
@@ -203,9 +204,10 @@ to `manual-<pid>` (`listen.py` L109-110, written at L150-151), so a hand-started
 `claude_pid` dying (`listen.py` `_watchdog`). The table is a snapshot (§2),
 not a lock query. Under
 `claude -p` monitors do not run and `CLAUDE_CODE_SESSION_ATTENDED=0`, so such
-runs never count. The approximation is that a Claude session with no listener
-file (plugin disabled, `ears stop`, fatal exit) is invisible; §5.1 asks the
-owner about it.
+runs never count. A Claude session with no listener file (plugin disabled,
+`ears stop`, fatal exit), or whose listener has taken `mic.lock` but not yet
+published `starting`, is invisible here. So "no listener file" is not enough
+to launch (I2); §5.1 asks the owner what else is.
 
 | What `config.listeners()` shows | Meaning | Wake listener |
 | --- | --- | --- |
@@ -213,7 +215,7 @@ owner about it.
 | a holder `paused` | ears is off, session running | **armed**. Phrase ⇒ resume that holder, after checking `control.json` `session` equals its `session_id` (if not: log, do nothing). |
 | a holder `error` | the holder is retrying its own open, or shutting down fatally | mic closed, no launch, log once. A fatal holder disappears within seconds and the next row applies. |
 | no holder, an attended `standby` | the holder just left; a standby takes over within 2 s | mic closed, no launch. If it lasts over 10 s, log it and keep waiting. |
-| no holder, only unattended `standby`, or nothing | no Claude session running | **armed**. Phrase ⇒ launch, with a 30 s cooldown. |
+| no holder, only unattended `standby`, or nothing | probably no Claude session running | **armed only for launch, and only under I2**. Phrase ⇒ check I2's evidence at that moment; launch, with a 30 s cooldown, only if it all holds and the owner has agreed to §5.1. Otherwise log `action=none reason=<which check>` and do nothing. Until the owner answers, the launch path ships disabled. |
 
 After acting, the wake listener stays closed until the target reaches
 `listening` (resume: up to 5 s; launch: up to 90 s), then follows the table
@@ -228,7 +230,8 @@ saw. So the design adds a real lock, nested under the existing one:
 
 - **`mic.lock` keeps its meaning**: the session that owns the microphone,
   held from before `_serve` until the listener exits, paused or not. The wake
-  listener never takes it. That is what lets the paused holder stay "the
+  listener never holds it; its only contact is I2's non-blocking probe, taken
+  and released at once, before a launch. That is what lets the paused holder stay "the
   session that had the lock before `ears pause`".
 - **`run/mic-open.lock` (new, `FileLock`) is the device**: whoever has the
   device open holds it, and nobody opens the device without it. Lock order is
@@ -276,17 +279,28 @@ Each row is a review finding turned into a rule; the test is part of §6.
 | # | Invariant | Test |
 | --- | --- | --- |
 | I1 | A listener state file is an advisory snapshot. It may show a holder that has released `mic.lock`, or no holder while one holds it (§2). No action is taken on a row alone. | Unit, with a stand-in listener frozen by `SIGSTOP` (a) after taking `mic.lock`, before writing `starting`, and (b) after releasing it, before unlinking its `paused` file: the phrase launches nothing in (a) and changes no `control.json` in (b). |
+| I2 | "No listener file" alone never launches. A launch needs every check of §5.1 at the moment of the phrase, and the owner's agreement (`wake_launch`); otherwise nothing happens and the reason is logged. | Unit, with stand-in processes and a stand-in `ps`: no listener file but (i) a live `claude` with no listener, (ii) `mic.lock` held by a listener that has not written `starting`, (iii) a standby that appears between the two reads, (iv) `wake_launch = false`: the launcher stand-in is never called. All checks pass: called once. |
 
 ## 5. Proposed answers to what is still open (owner to confirm)
 
-1. **A Claude session that has no listener file** (plugin not enabled, `ears
-   stop`, or a fatal listener error) is invisible under §4.1's definition, so
-   the phrase would launch a new session next to it. Proposed: accept that,
-   because there is nothing to resume in it, and log `action=launch
-   reason=no-listener`. The alternative is to also look for live `claude`
-   processes and do nothing when one exists, which leaves the phrase with no
-   effect. An `error` holder or an attended `standby` never leads to a launch
-   (§4.1).
+1. **Open: what proves "no Claude session is running"?** The owner
+   authorised a launch only then (§1). The listener table cannot prove it: a
+   session with the plugin disabled, after `ears stop` or a fatal listener
+   error, or whose listener is between taking `mic.lock` and writing
+   `starting`, has no row (§2, §4.1). **Proposed (I2):** launch only when, at
+   the moment of the phrase, all of these hold: (a) no listener file in two
+   table reads at least 2.5 s apart (longer than a standby's 2 s retry and
+   the lock-to-`starting` gap); (b) a non-blocking probe of `mic.lock`
+   succeeds, and is released at once (a standby that collides retries 2 s
+   later); (c) no live process of this user named `claude`, found with
+   `ps -U <uid> -o pid=,comm=` (`/bin/ps`, absolute). If (c) fails, the
+   phrase does nothing and logs `action=none reason=claude-running`: a
+   session without ears gets no new window next to it. The cost is that the
+   phrase does nothing while any `claude` runs without a listener, including
+   `claude -p` jobs. **Until the owner confirms this or chooses another rule,
+   the launch path is built but disabled** (`wake_launch = false`), and the
+   phrase in that row only logs. An `error` holder or an attended `standby`
+   never leads to a launch (§4.1).
 2. **Owner-only later:** once voice biometrics ships, run
    `ownercheck` on the buffered phrase audio before acting. Until then, as
    decided, anyone can say it.
@@ -332,8 +346,9 @@ files; no agent, test or hook opens a real microphone for this work.
      lifecycle lines only, and the spotter output is discarded.
   3. Listener `listening`: the wake listener never opens its source, and
      `textfilter` drops a lone key-phrase utterance.
-  4. No session: the launcher stand-in is called once, and only once within
-     the cooldown.
+  4. No session, I2 satisfied and `wake_launch` on: the launcher stand-in is
+     called once, and only once within the cooldown. I2's negative cases are
+     in §4.3.
   5. Fail closed, for each of `indicator` = `off`, `on`, `require`: with a
      stand-in widget that never acknowledges `on`, the stand-in device is
      never opened; with one that dies while open, the device is closed and
@@ -359,7 +374,8 @@ files; no agent, test or hook opens a real microphone for this work.
 4. Wake service: the state table, GuardedSource, resume, log. TDD with the
    scenarios in §6.
 5. `textfilter` key-phrase rule (scenario 3).
-6. The launcher for Warp, tmux and Haiku, plus the cooldown.
+6. The launcher for Warp, tmux and Haiku, the cooldown and the I2 checks,
+   disabled (`wake_launch = false`) until the owner answers §5.1.
 7. `install.sh --wake`, then README and `ears status` showing the wake
    listener.
 
