@@ -24,6 +24,15 @@ started at login.
 | Whose voice | Anyone's, for now. Limiting it to the owner waits for voice biometrics. |
 | Order of work | This design first, then code. |
 
+The owner's words for the two launch rows and the voice row (issue #3, the
+2026-12-01 correction, quoted as written): "when we have no sessions running,
+a new warp and new tmux session and a new claude session should start;
+preferably with haiku. when at least one claude session is one, there should
+be at least one session that had the "lock" before "ears pause"; that one
+should tesume", and "not now, we need voice biometrics and tecognition;
+anyone can start". That correction withdraws the earlier reading "always
+start a new session"; do not build from it.
+
 ## 2. What the base branch already gives us
 
 - **The session to resume is already well defined.** `ears pause` closes the
@@ -69,14 +78,15 @@ started at login.
 | Changing the phrase later | Edit one line in a text file. | Retrain. |
 | Code licence | Apache-2.0 | Apache-2.0 |
 | Model licence | Comes from GigaSpeech's terms, not the runtime's: **verify** before shipping. | The shipped models are **CC BY-NC-SA 4.0**. A custom model's terms depend on the negative data used to train it: **verify**. |
-| Python dependency | The `sherpa-onnx` wheel, which brings its own ONNX Runtime. **Verify**: a cp314 macOS arm64 wheel exists (PyPI is not reachable from this sandbox), and it can be loaded next to the `onnxruntime` that the listener already imports. | `openwakeword` 0.6.0 requires `ai-edge-litert` on macOS, plus `scipy`, `scikit-learn`, `tqdm` and `requests`. The last release was 2024-02. Or we skip the package and run its three ONNX graphs on our own onnxruntime, the way `speaker.py` reimplements sherpa's speaker front end. |
+| Python dependency | The `sherpa-onnx` wheel, which brings its own ONNX Runtime. The orchestrator reports macOS arm64 wheels for cp311-cp315 for 2.0.3 (PyPI is not reachable from the sandbox, so not re-checked here). **Verify** it loads next to `onnxruntime`; the wake listener's own environment (§4) keeps it out of `ears listen` either way. | The released 0.6.0 declares `tflite-runtime` on Linux only; `ai-edge-litert` on macOS is on `main`, still labelled 0.6.0, unreleased. Both need `scipy`, `scikit-learn`, `tqdm` and `requests`. The last release was 2024-02. Or we skip the package and run its three ONNX graphs on our own onnxruntime, the way `speaker.py` reimplements sherpa's speaker front end. |
 | Upstream activity | Released v2.0.3 on 2026-11-22. We already use its speaker models and matched its fbank. | Repository last pushed 2025-12, last release 2024-02. |
 
 **Risks specific to this phrase.**
 
 - "I love you" is common speech, so the spotter must need the whole phrase.
-  For sherpa-onnx, the keyword is one token sequence and partial paths do not
-  trigger. For openWakeWord, the negative set must contain "I love you", "I
+  For sherpa-onnx, the keyword is one token sequence and partial paths should
+  not trigger (**verify**: not stated upstream; the near-miss set in §6
+  measures it). For openWakeWord, the negative set must contain "I love you", "I
   love you too" and "three thousand" on their own.
 - The phrase is long: about seven syllables, ~1.5 s. A long phrase helps
   against false accepts. **Verify** that openWakeWord's fixed input window
@@ -89,7 +99,8 @@ started at login.
 **Try the sherpa-onnx keyword spotter first.** It needs no training, data or
 GPU. The phrase can be changed without retraining, which matters because it
 has already changed twice ("Oh my god, Donna", then "Hey Luna"). It has an
-English model that fits the always-on budget, the runtime licence is clean,
+small English model (3.3 M parameters; its always-on CPU and memory are
+**verify**, measured in §6), the runtime licence is clean,
 and the project already depends on sherpa's model releases.
 
 Keep openWakeWord as the fallback, run as bare ONNX graphs on our own
@@ -119,8 +130,10 @@ login ─► wake service (LaunchAgent, KeepAlive)
 - **A separate process from `ears listen`.** One wake service per user is
   enough, guaranteed by `run/wake.lock` (a `FileLock`). That lock says only
   "the wake service is running"; it has nothing to do with the microphone.
-  It imports nothing from the voice server's environment (Kokoro, PyTorch),
-  per CLAUDE.md.
+  It has its own uv inline-metadata entry script, as `lib/speak.py` does for
+  the voice server, so `sherpa-onnx` never enters `ears.py`'s environment
+  (which `tests/test_plugin_layout.py` pins to `pyproject.toml`) and nothing
+  from Kokoro or PyTorch enters its own, per CLAUDE.md.
 
 - **No pill, no microphone, whatever `indicator` says.** Today
   `GuardedSource.open()` opens the device even when `Indicator.show()` fails,
@@ -139,13 +152,15 @@ login ─► wake service (LaunchAgent, KeepAlive)
 - **Nothing that is heard is kept.** Audio stays in a rolling buffer of a few
   seconds in memory. There is no transcript, no session file and no stdout,
   because the wake listener is not a monitor and has no event stream. The log
-  gets only `wake: detected score=0.71 action=resume|launch` and lifecycle
-  lines. The spotter's only output is the keyword or nothing, so other speech
+  gets only `wake: detected action=resume|launch` (plus a score where the
+  backend has one; sherpa-onnx's `KeywordResult` has none) and lifecycle
+  lines, never the keyword text. The spotter's only output is the keyword or nothing, so other speech
   never becomes text at all. That covers scenario 2.
 - **Scenario 3: the phrase while ears is on.** The wake listener's mic is
   closed then, so `ears listen` hears the phrase. `textfilter` gets a rule that
   drops an utterance that is only the key phrase (with "3000" in words or
-  digits) before it is batched. Ears stays on and nothing reaches the model.
+  digits) before it is batched. It reads the phrase from the same
+  configuration as the spotter, so changing the phrase changes both. Ears stays on and nothing reaches the model.
 - **Launching a session.** Run `tmux new-session -d -s donna-<time> 'claude
   --model haiku'`, then open Warp attached to it through a Warp launch
   configuration (**verify** the mechanism: a `warp://launch/...` URI or `open
@@ -154,7 +169,13 @@ login ─► wake service (LaunchAgent, KeepAlive)
   windows.
 - **Installing it.** `scripts/install.sh --wake` writes the LaunchAgent plist
   to `~/Library/LaunchAgents` and `--uninstall` removes it. That is user
-  configuration outside the repository, so the installer asks first.
+  configuration outside the repository, so the installer asks first. launchd
+  starts agents with `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, so the plist sets
+  `PATH` to include the directories where the installer found `uv`, `tmux`
+  and `claude`, and the launch command uses absolute paths. The plist points
+  at a stable wrapper under `~/.donna/bin`, which every `install.sh` run
+  rewrites to the current plugin cache, so moving the checkout or upgrading
+  the plugin does not break it.
 - **Microphone permission (risk, verify on the Mac).** macOS grants the
   microphone to the "responsible" app. A uv-run Python started by launchd may
   never show the prompt, and may be denied silently. If so, the service needs
@@ -270,10 +291,15 @@ files; no agent, test or hook opens a real microphone for this work.
 - **Bake-off corpus.** For positives, `say -v <voice> -o` the phrase with every
   installed English macOS voice, at several rates, mixed with noise at 5-10
   dB, plus a few owner recordings when the owner offers them. For negatives,
-  a few hours of ordinary speech and media, plus the near-misses: "I love
+  a few hours of public speech corpora and media, never recordings made in the
+  house, plus the near-misses: "I love
   you", "I love you too", "three thousand", "I love you three times", "I love
   you so much". The corpus lives in the test-asset cache
-  (`DONNA_TEST_ASSETS`, pinned by sha256) and is never committed.
+  (`DONNA_TEST_ASSETS`, pinned by sha256) and is never committed. Owner
+  recordings are biometric and private like transcripts: they stay in a local
+  directory with mode 0700 under `DONNA_HOME`, appear in no committed manifest,
+  are never fetched or uploaded, and the tests that use them skip when they
+  are absent.
 - **Targets** (openWakeWord's published bar): false rejects below 5%, false
   accepts below 0.5 per hour, detection latency under 1 s after the phrase
   ends, and CPU of the always-on process measured on the M-series Mac.
