@@ -170,7 +170,7 @@ def test_stderr_from_a_started_listener_never_reaches_the_log(tmp_path):
         f"    sys.stderr.write({SECRET!r} + '\\n')\n"
         "    raise RuntimeError(" + repr(SECRET) + ")\n",
     )
-    stand_in = f"exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"${{@:5}}\"\n"
+    stand_in = f'exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "${{@:5}}"\n'
     result, log = run_listen_with_stand_in_uv(tmp_path, stand_in)
     assert result.returncode == 0  # the owning session is gone
     assert "listener started, then exited with status 1" in log
