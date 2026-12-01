@@ -159,7 +159,8 @@ login ─► wake service (LaunchAgent, KeepAlive)
   microphone to the "responsible" app. A uv-run Python started by launchd may
   never show the prompt, and may be denied silently. If so, the service needs
   a small signed app bundle or helper as its responsible process. This is the
-  first thing to prove on the Mac, before the spotter work.
+  first thing to prove on the Mac, before the spotter work, and only the
+  owner can prove it (§6).
 
 ### 4.1 What "a Claude session is running" means, and every state
 
@@ -252,7 +253,19 @@ open.
 
 ## 6. How it is tested and chosen (no live microphone)
 
-All of this runs from files, per CLAUDE.md.
+CLAUDE.md: never open the microphone to test. Everything below runs from
+files; no agent, test or hook opens a real microphone for this work.
+
+- **The wake listener takes `--input-file`**, like `ears listen`, and builds
+  an `audio.FileSource` from it instead of `audio.MicSource`. The tests'
+  fixture replaces `audio.MicSource` with a stand-in that fails the test if
+  it is constructed, so a wrong branch cannot reach the device.
+- **The one live check is the owner's.** Whether launchd's process gets the
+  microphone (§4) is a manual check the owner runs on the Mac when they
+  choose, like `ears doctor --mic-test`: a `--mic-check` that opens the
+  device for 2 s with the pill up, reports granted or denied, and keeps no
+  audio. Agents only prepare it and ask; it is never in the test suite, the
+  pre-commit hook or the bake-off.
 
 - **Bake-off corpus.** For positives, `say -v <voice> -o` the phrase with every
   installed English macOS voice, at several rates, mixed with noise at 5-10
@@ -284,13 +297,15 @@ All of this runs from files, per CLAUDE.md.
      `error`, attended `standby` with no holder, and a dead `claude_pid` each
      produce the row's action and nothing else; the phrase never launches
      while a holder or an attended standby exists.
-  Tests never start Warp, tmux or Claude, and never touch the real home.
+  Tests never start Warp, tmux or Claude, and never touch the real home or
+  a real system tool: the launcher and `PATH` lookups are stand-ins.
   `DONNA_HOME` is private, and temporary paths are compared after `realpath`
   (macOS `/var` → `/private/var`).
 
 ## 7. Order of work after this design is accepted
 
-1. Prove the LaunchAgent gets the microphone on the Mac (§4, permission risk).
+1. Ask the owner to run the `--mic-check` from a LaunchAgent on the Mac (§4,
+   permission risk; §6: the owner runs it, not an agent).
 2. Run the bake-off from files: sherpa-onnx first, openWakeWord only if needed.
 3. `mic-open.lock` and `mic-want` in `GuardedSource`, with the race test
    (§4.2); then the listener's lifecycle tests, as CLAUDE.md requires.
