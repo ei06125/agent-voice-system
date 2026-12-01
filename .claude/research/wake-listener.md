@@ -122,11 +122,20 @@ login ─► wake service (LaunchAgent, KeepAlive)
   It imports nothing from the voice server's environment (Kokoro, PyTorch),
   per CLAUDE.md.
 
-- **The indicator rule holds.** The wake listener opens the mic only through
-  `indicator.GuardedSource`, like the listener does. The pill gets a distinct
-  state, for example "<title> · waiting for the phrase", so a closed
-  transcription mic is never shown as "mic on" and never hidden either.
-  `"indicator": "require"` keeps the wake listener closed too.
+- **No pill, no microphone, whatever `indicator` says.** Today
+  `GuardedSource.open()` opens the device even when `Indicator.show()` fails,
+  unless `indicator` is `require` (`indicator.py` L296-301); `ears listen`
+  makes the default `on` tolerable by shouting into its session and checking
+  `ensure()` every 2 s. The wake listener has no session to shout into, so it
+  always fails closed: its `Indicator` is built with `required=True`
+  regardless of the configured mode, it opens only through `GuardedSource`,
+  and it calls `ensure()` every second while open and closes the device
+  (releasing `mic-open.lock`) the moment that fails. If `indicator` is `off`,
+  or the platform has no pill (`indicator.mode` returns `off` off macOS), the
+  wake listener never opens the microphone and logs why once. This needs two
+  small changes to `Indicator`: a `required` override, and the pill text,
+  which is hard-coded to "<title> · mic on" (L197), so that it can read
+  "<title> · waiting for the phrase".
 - **Nothing that is heard is kept.** Audio stays in a rolling buffer of a few
   seconds in memory. There is no transcript, no session file and no stdout,
   because the wake listener is not a monitor and has no event stream. The log
@@ -265,8 +274,12 @@ All of this runs from files, per CLAUDE.md.
      `textfilter` drops a lone key-phrase utterance.
   4. No session: the launcher stand-in is called once, and only once within
      the cooldown.
-  5. The device-lock race test of §4.2.
-  6. One test per row of §4.1, built from state files written into the
+  5. Fail closed, for each of `indicator` = `off`, `on`, `require`: with a
+     stand-in widget that never acknowledges `on`, the stand-in device is
+     never opened; with one that dies while open, the device is closed and
+     `mic-open.lock` released within 1 s.
+  6. The device-lock race test of §4.2.
+  7. One test per row of §4.1, built from state files written into the
      private `DONNA_HOME` (live pids from stand-in processes): a holder in
      `error`, attended `standby` with no holder, and a dead `claude_pid` each
      produce the row's action and nothing else; the phrase never launches
