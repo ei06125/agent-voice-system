@@ -64,13 +64,16 @@ case "$command_name" in
     # whisper-server.log.
     ears_dir="${DONNA_HOME:-$HOME/.donna}/ears"
     log_file="$ears_dir/ears.log"
-    errors="$ears_dir/run/listener.stderr"
+    # One capture file per launcher, like run/listener-<pid>.json: several
+    # sessions may run a listener against the same DONNA_HOME at once.
+    errors="$ears_dir/run/listener-$$.stderr"
     # This runs before the listener's config.ensure_dirs(), which makes the
     # state tree readable by the user only (0700) but does not tighten
     # directories that already exist. So create the tree, and every file
     # written here, under umask 077, in subshells so that uv and the listener
     # keep the inherited umask.
     (umask 077 && mkdir -p "$ears_dir/run" && : >"$errors") 2>/dev/null || errors=""
+    trap '[ -n "$errors" ] && rm -f "$errors"' EXIT
     log_error() {
       [ -n "$errors" ] || return 0
       (umask 077 && printf '%s %s ERROR launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S,000')" "$$" "$1" \

@@ -6,6 +6,7 @@ log should be enough to diagnose a deaf session (issue #4)."""
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -80,3 +81,54 @@ def test_a_fresh_state_tree_is_private_from_the_first_launch(tmp_path):
     for path in (home, home / "ears", home / "ears" / "run", log):
         assert path.stat().st_mode & 0o077 == 0, f"{path} is {oct(path.stat().st_mode)}"
 
+
+def test_concurrent_launchers_keep_their_own_stderr(tmp_path):
+    """Several sessions run `ears listen` against one DONNA_HOME. Each
+    launcher's captured stderr is its own, and is gone once it exits."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gate = tmp_path / "gate"
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/bash\n"
+        'echo "$TAG first" >&2\n'
+        ': >"$READY"\n'
+        f'while [ ! -e "{gate}" ]; do sleep 0.05; done\n'
+        'echo "$TAG second" >&2\n'
+        "exit 1\n"
+    )
+    uv.chmod(0o755)
+    home = Path(os.environ["DONNA_HOME"])
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EARS_")}
+    env.update(PATH=f"{bin_dir}:{env['PATH']}", CLAUDE_PID=str(dead_pid()))
+
+    def wait_for(path: Path) -> None:
+        deadline = time.monotonic() + 20
+        while not path.exists():
+            assert time.monotonic() < deadline, f"{path} never appeared"
+            time.sleep(0.05)
+
+    launchers = {}
+    for tag in ("A", "B"):
+        ready = tmp_path / f"ready-{tag}"
+        launchers[tag] = subprocess.Popen(
+            [str(LAUNCHER), "listen"],
+            env={**env, "TAG": tag, "READY": str(ready)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        wait_for(ready)
+    gate.touch()
+    outputs = {tag: process.communicate(timeout=30) for tag, process in launchers.items()}
+
+    for tag, other in (("A", "B"), ("B", "A")):
+        stdout, stderr = outputs[tag]
+        assert stdout == ""
+        assert f"{tag} first" in stderr and f"{tag} second" in stderr
+        assert other not in stderr
+        assert "\0" not in stderr
+    log = (home / "ears" / "ears.log").read_text()
+    for tag in ("A", "B"):
+        assert f"{tag} first" in log and f"{tag} second" in log
+    assert not list((home / "ears" / "run").glob("*.stderr"))
