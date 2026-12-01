@@ -40,8 +40,12 @@ start a new session"; do not build from it.
   L391-398: a pause only calls `source.close()`). So "the session that had the
   lock before `ears pause`" is the current lock holder, and there is at most
   one. `control.json` is the switch it reads every 0.3 s, and it records that
-  holder's session id. Resuming it by voice is the same thing `ears resume`
-  does: `config.write_control(paused=False)`.
+  holder's session id. Resuming it by voice must **not** be what `ears
+  resume` does: `config.write_control()` is a separate read, merge and
+  replace (`config.py` L216-221), so the holder can change between the wake
+  listener's check and its write, and a successor's `_serve` may have just
+  initialised `control.json` (`listen.py` L297-304). The wake listener
+  instead leaves a request that only the paused holder itself applies (I3).
 - **State files are advisory snapshots, not proof of who holds the lock.**
   Only the process holding `mic.lock` reaches `_serve`/`_capture`, which
   write `starting`, `listening`, `paused` or `error`, but the file lags the
@@ -128,7 +132,8 @@ login ─► wake service (LaunchAgent, KeepAlive)
            │                                           │ "I love you 3000"
            │                                           ▼
            │       close own microphone, release mic-open.lock, then act:
-           │         • holder paused ─► write_control(paused=False)
+           │         • holder paused ─► run/wake-resume.json for that pid;
+           │                             the holder applies it itself (I3)
            │         • no session    ─► launch, only if I2 holds and the owner
            │                             agreed (§5.1); else log and do nothing
            │
@@ -212,7 +217,7 @@ to launch (I2); §5.1 asks the owner what else is.
 | What `config.listeners()` shows | Meaning | Wake listener |
 | --- | --- | --- |
 | a holder `listening` or `starting` | ears is on | mic closed. `ears listen` hears the phrase; `textfilter` drops it (below). |
-| a holder `paused` | ears is off, session running | **armed**. Phrase ⇒ resume that holder, after checking `control.json` `session` equals its `session_id` (if not: log, do nothing). |
+| a holder `paused` | ears is off, session running | **armed**. Phrase ⇒ a resume request addressed to that holder's `pid` and `session_id`, which the holder validates and applies (I3). The wake listener never writes `control.json`. |
 | a holder `error` | the holder is retrying its own open, or shutting down fatally | mic closed, no launch, log once. A fatal holder disappears within seconds and the next row applies. |
 | no holder, an attended `standby` | the holder just left; a standby takes over within 2 s | mic closed, no launch. If it lasts over 10 s, log it and keep waiting. |
 | no holder, only unattended `standby`, or nothing | probably no Claude session running | **armed only for launch, and only under I2**. Phrase ⇒ check I2's evidence at that moment; launch, with a 30 s cooldown, only if it all holds and the owner has agreed to §5.1. Otherwise log `action=none reason=<which check>` and do nothing. Until the owner answers, the launch path ships disabled. |
@@ -252,8 +257,8 @@ saw. So the design adds a real lock, nested under the existing one:
 - **Handoff, paused holder → wake → holder.** Pause: the holder closes the
   device and releases `mic-open.lock`; the wake listener sees `paused`, takes
   the lock and opens. Phrase: the wake listener closes the device, releases
-  the lock, writes `paused=False`, and stays closed (§4.1). The holder's
-  next 0.3 s control read takes the lock and opens. A typed `ears resume`
+  the lock, writes the resume request (I3), and stays closed (§4.1). The
+  holder's next 0.3 s control read applies it, takes the lock and opens. A typed `ears resume`
   goes the same way through `mic-want`. Launch: the same, with a new listener
   at the end.
 
@@ -280,6 +285,7 @@ Each row is a review finding turned into a rule; the test is part of §6.
 | --- | --- | --- |
 | I1 | A listener state file is an advisory snapshot. It may show a holder that has released `mic.lock`, or no holder while one holds it (§2). No action is taken on a row alone. | Unit, with a stand-in listener frozen by `SIGSTOP` (a) after taking `mic.lock`, before writing `starting`, and (b) after releasing it, before unlinking its `paused` file: the phrase launches nothing in (a) and changes no `control.json` in (b). |
 | I2 | "No listener file" alone never launches. A launch needs every check of §5.1 at the moment of the phrase, and the owner's agreement (`wake_launch`); otherwise nothing happens and the reason is logged. | Unit, with stand-in processes and a stand-in `ps`: no listener file but (i) a live `claude` with no listener, (ii) `mic.lock` held by a listener that has not written `starting`, (iii) a standby that appears between the two reads, (iv) `wake_launch = false`: the launcher stand-in is never called. All checks pass: called once. |
+| I3 | Resume is bound to the holder that was paused. The wake listener writes `run/wake-resume.json` (`pid`, `session_id`, `created_at`) atomically and nothing else. Only a listener in `_capture` that holds `mic.lock` acts on it, on its 0.3 s control tick: it claims the file by `os.rename` to a private name (so it is applied once), and if `pid` and `session_id` are its own and the request is under 2 s old, it calls `write_control(paused=False)` itself. Any other listener deletes it unapplied. Holding `mic.lock`, the holder cannot be replaced while it writes. Not in the signal handler. | Integration, private `DONNA_HOME`: holder A paused; the wake listener reads the table and, after detection but before writing the request (a test hook holds it there), A is killed and a successor B takes `mic.lock` and initialises `control.json`. Then the request is written. Pass: B's `control.json` is byte-for-byte unchanged, the request is gone within 1 s, the wake log has `resume target gone`, and nothing is launched. Plus: an expired request and one naming the right pid but another `session_id` are both dropped. Run the listener lifecycle tests too (CLAUDE.md). |
 
 ## 5. Proposed answers to what is still open (owner to confirm)
 
@@ -340,8 +346,8 @@ files; no agent, test or hook opens a real microphone for this work.
   ends, and CPU of the always-on process measured on the M-series Mac.
 - **Acceptance tests** (pytest-bdd, `tests/features/wake_listener.feature`).
   These use a stand-in spotter and a `FileSource`, like the listener's tests:
-  1. Paused lock holder plus the phrase: `control.json` gets `paused=False`,
-     and the wake listener closed its source first.
+  1. Paused lock holder plus the phrase: the holder sets `paused=False` in
+     `control.json` itself, and the wake listener closed its source first.
   2. Paused plus other speech: no session file, no stdout, the log has
      lifecycle lines only, and the spotter output is discarded.
   3. Listener `listening`: the wake listener never opens its source, and
