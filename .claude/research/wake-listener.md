@@ -239,9 +239,13 @@ again. If the target never gets there, it logs that and re-arms.
 ### 4.2 One owner of the microphone device
 
 Polling state files cannot keep two processes off the device: `_capture`
-opens the device before it writes `listening`, and a typed `ears resume` or a
-standby takeover reopens it within 0.3 s, whatever the wake listener last
-saw. So the design adds a real lock, nested under the existing one:
+opens the device before it writes `listening`, and the device can be opened
+again at any time, whatever the wake listener last saw: after a typed
+`ears resume` the paused holder reopens it on its next control tick (0.3 s,
+`listen.py` L385-391); a standby takes a released `mic.lock` on its next
+retry (2 s, L256-263) and opens the device once `_serve` has started, with
+no bound this design can rely on. So the design adds a real lock, nested
+under the existing one:
 
 - **`mic.lock` keeps its meaning**: the session that owns the microphone,
   held from before `_serve` until the listener exits, paused or not. The wake
