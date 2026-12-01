@@ -73,9 +73,7 @@ def test_a_fresh_state_tree_is_private_from_the_first_launch(tmp_path):
     uv.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if not k.startswith("EARS_")}
     env.update(PATH=f"{bin_dir}:{env['PATH']}", DONNA_HOME=str(home), CLAUDE_PID=str(dead_pid()))
-    subprocess.run(
-        [str(LAUNCHER), "listen"], env=env, capture_output=True, timeout=30, umask=0o022
-    )
+    subprocess.run([str(LAUNCHER), "listen"], env=env, capture_output=True, timeout=30, umask=0o022)
     log = home / "ears" / "ears.log"
     assert "uv failed" in log.read_text()
     for path in (home, home / "ears", home / "ears" / "run", log):
