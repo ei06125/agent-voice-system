@@ -29,10 +29,12 @@ When the plugin is enabled, a `SessionStart` hook has already told you what the
   handler, and a lock taken there deadlocks with the microphone open.
 - **Only `ears resume` moves the microphone** (`grant.py`). Waiting listeners
   block on `mic.lock` and let go of it when a grant names another; `paused`
-  survives a change of holder. Every write of `control.json` goes through
-  `grant.py`, under `run/grant.lock`: a writer outside it can undo `ears
-  pause`. Run `tests/test_handover.py` after touching either, and `uv run python tests/handover_winrate.py` after changing how a
+  survives a change of holder. Run `tests/test_handover.py` after touching
+  either, and `uv run python tests/handover_winrate.py` after changing how a
   waiter waits.
+- **Every write of `control.json` goes through `grant.py`**, under
+  `run/grant.lock`: a writer outside it can undo `ears pause`. Nothing slow
+  runs inside that lock.
 - **The microphone must not be open without the indicator, nor the indicator
   up without the microphone.** `indicator.GuardedSource` wraps the microphone
   so that every open and close passes through it; open the microphone through

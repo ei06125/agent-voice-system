@@ -290,7 +290,9 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   the session that asked goes away, or `ears pause` withdraws the request,
   before the microphone has moved, the holder keeps it. It also keeps it, and
   withdraws the request, if the asking listener has not started to wait for it
-  within 10 seconds.
+  within 10 seconds. Nor does the microphone move while `/bin/ps` cannot
+  confirm that the process named by the request is still the listener that
+  asked; the log says when that lookup fails.
 - When the holder ends and nobody has asked, a waiting session takes over. If
   the microphone was paused it stays paused, closed, until `ears resume` is run
   somewhere, even when that is in a session started days later. `ears pause`

@@ -270,16 +270,21 @@ def _process_name(pid: int) -> str:
         return ""
 
 
+# By its full path: a check that depends on it must not depend on PATH.
+PS = "/bin/ps"
+PS_TIMEOUT_S = 1.0
+
+
 def process_start(pid: int) -> str:
     """When process ``pid`` started, "" if that cannot be told. It tells a
     process from a later one that was given the same pid. The locale and time
     zone are fixed, so that every process reads the same text."""
     try:
         return subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
+            [PS, "-o", "lstart=", "-p", str(pid)],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=PS_TIMEOUT_S,
             check=False,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
         ).stdout.strip()

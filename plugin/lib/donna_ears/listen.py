@@ -120,6 +120,12 @@ class Listener:
         self.session_id = os.environ.get("CLAUDE_CODE_SESSION_ID") or f"manual-{os.getpid()}"
         self.started_at = time.time()
         self.process_start = config.process_start(os.getpid())
+        if not self.process_start:
+            log.warning(
+                "cannot read this process's own start time (%s): a grant for it "
+                "is checked by pid only",
+                config.PS,
+            )
         self.batcher = Batcher(cfg)
         self.transcript = TranscriptLog(self.session_id)
         self.server: stt.WhisperServer | None = None
@@ -327,7 +333,10 @@ class Listener:
                 )
                 if not self._block_on(lock):
                     return None
-            verdict = grant.take(os.getpid(), self.session_id, self.log)
+            verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
+            if verdict == "leaving":
+                lock.release()
+                return None
             if verdict != "other":
                 self._lock = lock
                 with self._state_lock:
@@ -406,8 +415,8 @@ class Listener:
             return True
         if verdict == "expired":
             self.log.warning(
-                "handover: pid %s did not queue within %.0f s: resume withdrawn, "
-                "the microphone stays here",
+                "handover: pid %s did not queue, or could not be checked, within %.0f s: "
+                "resume withdrawn, the microphone stays here",
                 waiting_for["pid"],
                 HANDOVER_TARGET_S,
             )
@@ -418,14 +427,14 @@ class Listener:
         self.log.info("handover: released the microphone")
         self.write_state("standby", detail="another session holds the microphone", queued=False)
 
-        def not_yet_taken() -> bool:
-            granted = grant.live(self.log)
-            return granted is not None and not grant.names(granted, os.getpid(), self.session_id)
-
         # Do not queue up again before it has been taken, unless it is already
         # on its way back here.
         deadline = time.monotonic() + HANDOVER_SETTLE_S
-        while time.monotonic() < deadline and not_yet_taken() and not self.stop.wait(0.02):
+        while (
+            time.monotonic() < deadline
+            and grant.awaiting_another(os.getpid(), self.session_id)
+            and not self.stop.wait(0.02)
+        ):
             pass
         return None
 
@@ -589,7 +598,8 @@ class Listener:
                 next_control = now + 0.3
                 # Looked at and used up in one step: a later pause or resume
                 # must not be undone.
-                if grant.take(os.getpid(), self.session_id, self.log) == "other":
+                verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
+                if verdict == "other":
                     self.log.info("handover: `ears resume` ran in another session")
                     self._submit(segmenter.flush(time.time()))
                     self._handing_over = True
@@ -631,6 +641,8 @@ class Listener:
                     self._tick(False, now - last_voice)
                     self.stop.wait(0.2)
                     continue
+                if self._stopping():
+                    break  # seen since the loop last looked: do not open for it
                 try:
                     source.open()
                 except audio.SourceError as exc:
