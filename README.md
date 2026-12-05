@@ -120,7 +120,7 @@ it. It does this through a one-plugin marketplace it writes to
 | Remove it | `scripts/install.sh --uninstall` (transcripts, settings and models stay in `~/.donna`) |
 
 Installed at user scope, donna opens the microphone in **every interactive
-Claude Code session** on the machine. `ears pause` closes it for one session.
+Claude Code session** on the machine. `ears pause` closes it until `ears resume`.
 
 For development, load the working tree instead, without installing anything:
 
@@ -165,7 +165,8 @@ with it on.
 | Command | Effect |
 | --- | --- |
 | `ears status` | what the listener is doing |
-| `ears pause` / `ears resume` | close and reopen the microphone |
+| `ears pause` | close the microphone; it stays closed, whoever holds it next, until `ears resume` |
+| `ears resume` | open the microphone for the session this runs in, taking it from another session if need be |
 | `ears mode notes` | one digest a minute instead of a push at every pause (meetings, calls) |
 | `ears mode live` | back to conversation |
 | `ears voice on` / `ears voice off` | spoken replies for this session |
@@ -280,8 +281,23 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   `"indicator": "require"` the microphone stays closed instead. It is compiled
   on first use and needs the Xcode command line tools (`ears doctor` checks).
   Drag it anywhere; it remembers.
-- One session holds the microphone at a time. A second session waits and takes
-  over when the first ends. Headless runs (`claude -p`) never listen.
+- One session holds the microphone at a time. The others wait in line: they
+  load no speech model and open nothing. Headless runs (`claude -p`) never
+  listen.
+- `ears resume` gives the microphone to the session that runs it. The holder
+  delivers what it has heard, closes the device, stops its speech server and
+  goes to wait. A session without a listener cannot take the microphone. If
+  the session that asked goes away, or `ears pause` withdraws the request,
+  before the microphone has moved, the holder keeps it.
+- When the holder ends and nobody has asked, a waiting session takes over. If
+  the microphone was paused it stays paused, closed, until `ears resume` is run
+  somewhere, even when that is in a session started days later. `ears pause`
+  also withdraws a resume that has not happened yet.
+- A session that was already running an older donna (1.1.0) cannot hand the
+  microphone over. `ears resume` says which session that is; restart it, or run
+  `ears stop` in it. The session that asked is first in line, ahead of older
+  listeners that try for the microphone every two seconds (a very short moment
+  remains in which one of those can still win).
 - Speech output is local as well. What is spoken is not logged. The voice
   server listens on loopback only and serves only callers holding the token in
   its state file, which you alone can read. It exits when the sessions that
