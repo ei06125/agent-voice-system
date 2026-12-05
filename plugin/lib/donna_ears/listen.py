@@ -10,6 +10,8 @@ model, and stops it when the session ends. Everything here follows from that:
   watchdog covers the case where Claude Code itself is killed.
 * Only one listener may hold the microphone. A second session waits its turn
   instead of hearing, and answering, the same words.
+* An utterance that is only the key phrase is not speech for the model: it runs
+  the configured command (keyphrase.py) and is neither delivered nor stored.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import time
 
 from . import audio, config, events, indicator, owner, ownercheck, stt, textfilter, voice
 from .batcher import Batcher, Utterance
+from .keyphrase import KeyPhrase
 from .lock import FileLock
 from .segmenter import FRAME_SAMPLES, SAMPLE_RATE, Segmenter
 
@@ -134,6 +137,8 @@ class Listener:
         # Used only by the transcription worker; loads its model lazily there.
         self.owner = ownercheck.OwnerCheck(cfg, log, self.error_once)
         self.speaker_dropped = 0
+        # Used only by the transcription worker.
+        self.wake = KeyPhrase(cfg, log, self.error_once, out.notice)
         # The on-screen pill; made in _serve, and only for a real microphone.
         self.indicator: indicator.Indicator | None = None
 
@@ -156,6 +161,7 @@ class Listener:
                 language=str(self.cfg["language"]),
                 utterances=self.utterances,
                 rejected=self.rejected,
+                wake=self.wake.count,
                 pushed=self.pushed,
                 pending=len(self.batcher),
                 dropped_segments=self.dropped_segments,
@@ -273,10 +279,11 @@ class Listener:
             except OSError:
                 pass
             self.log.info(
-                "listener stop utterances=%s pushed=%s rejected=%s",
+                "listener stop utterances=%s pushed=%s rejected=%s wake=%s",
                 self.utterances,
                 self.pushed,
                 self.rejected,
+                self.wake.count,
             )
             self._done.set()
 
@@ -661,6 +668,11 @@ class Listener:
         )
         if not text:
             self.rejected += 1
+            return
+        if self.wake.matches(text):
+            # Before the transcript and the batch: these words are a command to
+            # this machine, not something to keep or to tell the model.
+            self.wake.trigger()
             return
         utterance = Utterance(
             text=text,

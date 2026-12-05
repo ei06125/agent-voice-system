@@ -179,6 +179,36 @@ with it on.
 or "what did we just say about the deploy?" works too. `/donna:ears pause` is
 the same thing as a slash command.
 
+### Key phrase
+
+An utterance that is only the key phrase, "I love you 3000" unless you change
+it, is not delivered to Claude and not written to the transcript. If
+`wake_command` is set, the listener runs it:
+
+```json
+{
+  "ears": {
+    "wake_command": "/usr/bin/open https://example.com/"
+  }
+}
+```
+
+- The whole utterance has to be the phrase. Case, punctuation and the spelling
+  of the number ("3,000", "three thousand") do not matter; "I love you" or "I
+  love you 3000 times" are ordinary speech.
+- The command line is split into words and run without a shell, so `~`,
+  variables and pipes are not expanded. Use absolute paths. It starts in your
+  home directory with the listener's environment (which puts the listener's own
+  Python first on `PATH`).
+- It runs detached: its output is discarded, it keeps running after the session
+  ends, and a repeat within `wake_cooldown_s` does not start it again. Claude
+  is told that it ran, or that it failed, and never what was said.
+- Only the session holding the microphone hears it, and only while it is
+  listening: after `ears pause` nothing does.
+- Anyone near the microphone, or a video playing, can say it. Configure only
+  something you would not mind a stranger starting. With owner-only listening
+  on, only speech that would be delivered counts.
+
 ### Settings
 
 `~/.donna/config.json`, read when a session starts. Every key is optional, and
@@ -208,6 +238,9 @@ the same thing as a slash command.
 | `max_wait_s` | `30.0` | Live: a monologue is delivered in chunks this long |
 | `busy_events`, `busy_interval_s` | `5`, `15.0` | Live: after this many pushes in a minute, space them this far apart |
 | `notes_interval_s` | `60.0` | Notes: length of one digest |
+| `wake_phrase` | `I love you 3000` | The [key phrase](#key-phrase). An utterance that is only this is neither delivered nor stored; empty switches it off |
+| `wake_command` | *(empty)* | Command line run when the key phrase is heard, without a shell. Empty runs nothing |
+| `wake_cooldown_s` | `30.0` | Least time between two runs of `wake_command` |
 | `vad_threshold`, `min_silence_ms`, `min_speech_ms`, `pre_roll_ms`, `max_utterance_s` | `0.5`, `700`, `250`, `300`, `28` | Voice activity detection |
 | `speak` | `false` | Start sessions with spoken replies on |
 | `voice` | `af_heart` | Kokoro voice. Its first letter is its language: `a` American and `b` British English, `p` Brazilian Portuguese, `e` Spanish, `f` French, `i` Italian. `ears say --voice pf_dora` picks one for a single reply |
@@ -226,7 +259,8 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   Whisper runs locally; its server listens on loopback only.
 - Transcript **text** is kept in `~/.donna/ears/sessions/<session>.jsonl`,
   readable by you alone, and it becomes part of the conversation, which goes to
-  Anthropic like anything you type.
+  Anthropic like anything you type. An utterance that is only the
+  [key phrase](#key-phrase) is the exception: it is kept nowhere.
 - The log (`~/.donna/ears/ears.log`) records timings and counts, never words.
 - The microphone is open exactly as long as the listener process lives, and the
   listener cannot outlive its session: it stops on SIGTERM, when the Claude Code
@@ -252,7 +286,7 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
 
 ```sh
 uv run --with pytest pytest -q tests     # everything, about a minute
-uv run --with pytest pytest -q tests --deselect tests/test_pipeline.py   # unit tests only, seconds
+uv run --with pytest pytest -q tests --deselect tests/test_pipeline.py --deselect tests/test_keyphrase_e2e.py   # unit tests only, seconds
 uvx ruff check plugin tests && uvx ruff format --check plugin tests
 ```
 
@@ -289,6 +323,7 @@ plugin/
     segmenter.py             speech probability -> utterances
     stt.py                   whisper-server process and client
     textfilter.py            rejects Whisper's hallucinations
+    keyphrase.py             matches the key phrase and runs its command
     batcher.py               when to push
     events.py                formatting and pacing within the harness's limits
     audio.py                 microphone and file sources

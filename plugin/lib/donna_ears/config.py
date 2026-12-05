@@ -48,6 +48,12 @@ DEFAULTS: dict[str, object] = {
     "busy_events": 5,  # live: this many events in a minute means "busy"...
     "busy_interval_s": 15.0,  # ...and events are then spaced this far apart
     "notes_interval_s": 60.0,  # notes: one digest per interval
+    # --- key phrase: an utterance that is only this is not delivered or stored ---
+    "wake_phrase": "I love you 3000",  # empty: no key phrase
+    # Run when the phrase is heard: split like a shell command line, but run
+    # without a shell. Empty runs nothing.
+    "wake_command": "",
+    "wake_cooldown_s": 30.0,  # least time between two runs
     # --- speech output (`ears say`) ---
     "speak": False,  # whether a session starts with spoken replies switched on
     "voice": "af_heart",  # Kokoro voice; its first letter is its language
