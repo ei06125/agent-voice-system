@@ -198,8 +198,11 @@ it, is not delivered to Claude and not written to the transcript. If
   love you 3000 times" are ordinary speech.
 - The command line is split into words and run without a shell, so `~`,
   variables and pipes are not expanded. Use absolute paths. It starts in your
-  home directory with the listener's environment (which puts the listener's own
-  Python first on `PATH`).
+  home directory with the environment the listener was started in, `PATH`
+  included, minus what is the listener's own or the session's: its Python
+  environment (`VIRTUAL_ENV`, that environment's `bin` on `PATH`, `UV`,
+  `UV_RUN_RECURSION_DEPTH`), `CLAUDECODE`, every `CLAUDE_*` and `EARS_*`
+  variable, and `DONNA_EARS_STARTED`.
 - It runs detached: its output is discarded, it keeps running after the session
   ends, and a repeat within `wake_cooldown_s` does not start it again. Claude
   is told that it ran, or that it failed, and never what was said.
@@ -212,7 +215,9 @@ it, is not delivered to Claude and not written to the transcript. If
 ### Settings
 
 `~/.donna/config.json`, read when a session starts. Every key is optional, and
-`EARS_<KEY>` in the environment overrides the file.
+`EARS_<KEY>` in the environment overrides the file. An empty variable is
+ignored, except `EARS_WAKE_PHRASE` and `EARS_WAKE_COMMAND`, where empty
+switches the setting off.
 
 ```json
 {

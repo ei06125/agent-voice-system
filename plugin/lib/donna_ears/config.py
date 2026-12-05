@@ -74,6 +74,10 @@ DEFAULTS: dict[str, object] = {
     "speaker_device": "",  # check every input against this enrolled device's voiceprint
 }
 
+# For these an empty value means "off", so an empty EARS_<KEY> is obeyed. For
+# every other setting an empty variable is ignored.
+EMPTY_IS_A_VALUE = ("wake_phrase", "wake_command")
+
 # Only these may be changed at runtime through control.json.
 MODES = ("live", "notes")
 SPEAKER_MODES = ("off", "shadow", "owner")
@@ -165,7 +169,7 @@ def load() -> dict[str, object]:
                 pass
     for key in DEFAULTS:
         env = os.environ.get("EARS_" + key.upper())
-        if env is not None and env != "":
+        if env is not None and (env != "" or key in EMPTY_IS_A_VALUE):
             try:
                 cfg[key] = _coerce(env, DEFAULTS[key])
             except (TypeError, ValueError):

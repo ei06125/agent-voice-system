@@ -36,7 +36,11 @@ def test_the_spoken_phrase_runs_the_command_and_nothing_else(donna_home, phrase,
     result = listen(donna_home, phrase, "--fast", EARS_WAKE_COMMAND=stand_in.command())
     assert result.returncode == 0, result.stderr
     assert result.stdout == HEARD
-    assert len(stand_in.settled(1)) == 1
+    (run,) = stand_in.settled(1)
+    # What `uv run --script` and the session set for the listener stays with it.
+    ours = {"VIRTUAL_ENV", "UV", "UV_RUN_RECURSION_DEPTH", "CLAUDE_PID", "EARS_MODEL"}
+    assert not ours & set(run["names"])
+    assert "/uv/environments" not in run["env"]["PATH"]
     assert not list((donna_home / "ears" / "sessions").glob("*.jsonl"))
     log = (donna_home / "ears" / "ears.log").read_text()
     assert "wake: detected action=command" in log

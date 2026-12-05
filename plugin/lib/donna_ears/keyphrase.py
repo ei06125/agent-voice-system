@@ -12,7 +12,7 @@ import shlex
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 _APOSTROPHE = re.compile(r"['’]")
 _NOT_WORD = re.compile(r"[^\w\s]")
@@ -23,6 +23,37 @@ _NOT_WORD = re.compile(r"[^\w\s]")
 _UNITS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
 _SPOKEN_THOUSANDS = re.compile(rf"\b({'|'.join(_UNITS)}) thousand\b")
 _GROUPED_THOUSANDS = re.compile(r"\b(\d{1,3}) 000\b")  # the separator is a space by now
+
+
+# What the command does not inherit: the listener's own Python (`uv run
+# --script` sets the first three and puts the environment's bin on PATH), this
+# Claude Code session, which the command outlives, and this listener's settings.
+_NOT_INHERITED = (
+    "VIRTUAL_ENV",
+    "UV",
+    "UV_RUN_RECURSION_DEPTH",
+    "CLAUDECODE",
+    "DONNA_EARS_STARTED",
+)
+_NOT_INHERITED_PREFIXES = ("CLAUDE_", "EARS_")
+
+
+def command_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """The environment ``wake_command`` runs in."""
+    kept = {
+        name: value
+        for name, value in environ.items()
+        if name not in _NOT_INHERITED and not name.startswith(_NOT_INHERITED_PREFIXES)
+    }
+    venv = environ.get("VIRTUAL_ENV")
+    if venv and "PATH" in kept:
+        ours = os.path.normpath(os.path.join(venv, "bin"))
+        kept["PATH"] = os.pathsep.join(
+            entry
+            for entry in kept["PATH"].split(os.pathsep)
+            if not entry or os.path.normpath(entry) != ours
+        )
+    return kept
 
 
 def normalise(text: str) -> str:
@@ -106,14 +137,19 @@ class KeyPhrase:
             # Not the session's project directory, which the command line
             # should not be resolved against.
             cwd=os.path.expanduser("~"),
+            env=command_environment(os.environ),
         )
 
     def _cannot_start(self, kind: str) -> None:
+        # Logged every time: the report is not repeated for a while.
+        self._log.info("wake: detected action=failed")
         self._report_error("wake", f"cannot start the key phrase command ({kind})")
 
     def _reap(self, child: subprocess.Popen) -> None:
         # A daemon thread: the listener never waits for the command to leave.
         status = child.wait()
         self._log.info("wake: command exited status=%s", status)
-        if status:
+        # Negative: ended by a signal, as when the user stops something that
+        # was meant to keep running. Logged above, and not a failure.
+        if status > 0:
             self._report_error("wake", f"the key phrase command failed (exit status {status})")
