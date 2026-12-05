@@ -48,6 +48,12 @@ DEFAULTS: dict[str, object] = {
     "busy_events": 5,  # live: this many events in a minute means "busy"...
     "busy_interval_s": 15.0,  # ...and events are then spaced this far apart
     "notes_interval_s": 60.0,  # notes: one digest per interval
+    # --- key phrase: an utterance that is only this is not delivered or stored ---
+    "wake_phrase": "I love you 3000",  # empty: no key phrase
+    # Run when the phrase is heard: split like a shell command line, but run
+    # without a shell. Empty runs nothing.
+    "wake_command": "",
+    "wake_cooldown_s": 30.0,  # least time between two runs
     # --- speech output (`ears say`) ---
     "speak": False,  # whether a session starts with spoken replies switched on
     "voice": "af_heart",  # Kokoro voice; its first letter is its language
@@ -67,6 +73,10 @@ DEFAULTS: dict[str, object] = {
     "speaker_threads": 1,
     "speaker_device": "",  # check every input against this enrolled device's voiceprint
 }
+
+# For these an empty value means "off", so an empty EARS_<KEY> is obeyed. For
+# every other setting an empty variable is ignored.
+EMPTY_IS_A_VALUE = ("wake_phrase", "wake_command")
 
 # Only these may be changed at runtime through control.json.
 MODES = ("live", "notes")
@@ -159,7 +169,7 @@ def load() -> dict[str, object]:
                 pass
     for key in DEFAULTS:
         env = os.environ.get("EARS_" + key.upper())
-        if env is not None and env != "":
+        if env is not None and (env != "" or key in EMPTY_IS_A_VALUE):
             try:
                 cfg[key] = _coerce(env, DEFAULTS[key])
             except (TypeError, ValueError):

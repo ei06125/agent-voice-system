@@ -56,7 +56,7 @@ When the plugin is enabled, a `SessionStart` hook has already told you what the
 
 ```sh
 uv run --with pytest pytest -q tests                                      # all, about a minute
-uv run --with pytest pytest -q tests --deselect tests/test_pipeline.py    # unit tests, seconds
+uv run --with pytest pytest -q tests --deselect tests/test_pipeline.py --deselect tests/test_keyphrase_e2e.py    # unit tests, seconds
 uvx ruff check plugin tests && uvx ruff format --check plugin tests
 claude plugin validate plugin
 ```
