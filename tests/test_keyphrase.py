@@ -90,6 +90,24 @@ def test_the_settings_have_the_documented_defaults():
     assert cfg["wake_cooldown_s"] == 30.0
 
 
+def test_an_empty_environment_value_switches_the_phrase_and_the_command_off(monkeypatch):
+    config.config_path().write_text(json.dumps({"ears": {"wake_command": "/usr/bin/true"}}))
+    assert config.load()["wake_command"] == "/usr/bin/true"
+    monkeypatch.setenv("EARS_WAKE_PHRASE", "")
+    monkeypatch.setenv("EARS_WAKE_COMMAND", "")
+    cfg = config.load()
+    assert cfg["wake_phrase"] == "" and cfg["wake_command"] == ""
+    assert not keyphrase.matches(PHRASE, cfg["wake_phrase"])
+
+
+def test_an_empty_environment_value_still_leaves_other_settings_alone(monkeypatch):
+    config.config_path().write_text(json.dumps({"ears": {"language": "pt"}}))
+    monkeypatch.setenv("EARS_MODEL", "")
+    monkeypatch.setenv("EARS_LANGUAGE", "")
+    cfg = config.load()
+    assert cfg["model"] == config.DEFAULTS["model"] and cfg["language"] == "pt"
+
+
 # --------------------------------------------------------- a stand-in command
 
 # Records how it was started, then exits with the status it was given, after an
@@ -107,7 +125,11 @@ def is_open(fd):
 fds = [int(name) for name in os.listdir("/dev/fd")]
 fds = sorted(fd for fd in fds if is_open(fd))  # drops the one listdir used
 null = os.stat(os.devnull).st_rdev
+# Names of everything, values of a few: a whole environment may hold secrets.
+shown = ("PATH", "HOME", "KEPT_BY_THE_COMMAND", "UV_CACHE_DIR", "DONNA_HOME")
 report = {
+    "names": sorted(os.environ),
+    "env": {name: os.environ[name] for name in shown if name in os.environ},
     "pid": os.getpid(),
     "sid": os.getsid(0),
     "fds": fds,
@@ -233,7 +255,27 @@ def test_a_command_that_cannot_start_is_reported_by_type_only(command, kind):
     seen.wake.trigger()
     assert seen.errors == [("wake", f"cannot start the key phrase command ({kind})")]
     assert seen.notices == []
+    assert seen.logged.getvalue().endswith("wake: detected action=failed\n")
     assert "action=command" not in seen.logged.getvalue()
+
+
+def test_each_failed_start_is_logged_even_when_the_report_is_not_repeated(make_listener):
+    made = make_listener("/nonexistent/wake-program")
+    made.hear("I love you 3000")
+    made.hear("I love you 3000")
+    assert made.stream.getvalue().count("[ears error]") == 1
+    assert made.logged.getvalue().count("wake: detected action=failed") == 2
+
+
+def test_a_command_ended_by_a_signal_is_logged_and_not_reported(stand_in):
+    """A command that keeps running and is stopped later has not failed."""
+    seen = Recorder(stand_in.command(sleep=60))
+    seen.wake.trigger()
+    (run,) = stand_in.settled(1)
+    os.kill(run["pid"], signal.SIGTERM)
+    wait_for(lambda: "wake: command exited status=-15" in seen.logged.getvalue(), "the reaper")
+    time.sleep(0.3)  # the report would come after the log line
+    assert seen.errors == []
 
 
 def test_a_command_that_fails_is_reported_by_its_exit_status(stand_in):
@@ -288,6 +330,46 @@ def test_the_command_gets_its_own_session_and_nothing_of_the_listeners(stand_in,
     finally:
         os.close(other)
         lock.release()
+
+
+def test_the_command_does_not_get_the_listeners_environment(stand_in, tmp_path, monkeypatch):
+    """The command outlives the session: not the listener's own Python, and
+    nothing that names a Claude Code session or configures this listener."""
+    venv = tmp_path / "listener-venv"
+    others = os.environ["PATH"]
+    monkeypatch.setenv("PATH", f"{venv}/bin{os.pathsep}{others}{os.pathsep}{venv}/bin/")
+    dropped = (
+        "VIRTUAL_ENV",
+        "UV",
+        "UV_RUN_RECURSION_DEPTH",
+        "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_ANYTHING_ELSE",
+        "EARS_MODEL",
+        "EARS_WAKE_COMMAND",
+        "DONNA_EARS_STARTED",
+    )
+    for name in dropped:
+        monkeypatch.setenv(name, "set-by-the-listener")
+    monkeypatch.setenv("VIRTUAL_ENV", str(venv))
+    monkeypatch.setenv("KEPT_BY_THE_COMMAND", "yes")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "cache"))  # the user's own setting
+    seen = Recorder(stand_in.command())
+    seen.wake.trigger()
+    (run,) = stand_in.settled(1)
+    assert sorted(set(dropped) & set(run["names"])) == []
+    assert run["env"]["PATH"] == others
+    assert run["env"]["KEPT_BY_THE_COMMAND"] == "yes"
+    assert run["env"]["UV_CACHE_DIR"] == str(tmp_path / "cache")
+    assert run["env"]["HOME"] == os.environ["HOME"]
+    assert run["env"]["DONNA_HOME"] == os.environ["DONNA_HOME"]
+    assert os.environ["VIRTUAL_ENV"] == str(venv), "the listener's own is left alone"
+
+
+def test_without_a_virtual_environment_the_path_is_left_as_it_is():
+    environ = {"PATH": "/usr/bin::/bin", "HOME": "/h"}
+    assert keyphrase.command_environment(environ) == environ
 
 
 # ------------------------------------------------------------- in the listener
@@ -377,3 +459,14 @@ def test_a_voice_the_owner_check_drops_runs_nothing(make_listener, stand_in, mon
     made.hear("I love you 3000")
     time.sleep(0.3)
     assert stand_in.runs() == []
+
+
+def test_an_unverified_reply_still_runs_the_command(make_listener, stand_in, monkeypatch):
+    """Anyone can start (issue #3): only a voice the check drops is refused.
+    Changing this route should be a decision, not an accident."""
+    made = make_listener(stand_in.command())
+    unverified = types.SimpleNamespace(route=owner.UNVERIFIED, record=dict)
+    monkeypatch.setattr(made.owner, "assess", lambda segment, samples: unverified)
+    made.hear("I love you 3000")
+    assert len(stand_in.settled(1)) == 1
+    assert len(made.batcher) == 0 and not made.transcript.path.exists()
