@@ -7,6 +7,7 @@ as donna 1.1.0 does, which knows nothing about any of this.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
@@ -18,10 +19,11 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 
-from donna_ears import cli, config, events, grant, listen
+from donna_ears import cli, config, events, grant, listen, stt, voice
 from donna_ears.batcher import Utterance
 from donna_ears.segmenter import Segment
 from handover_stand_ins import HEARD
@@ -797,3 +799,358 @@ def test_a_resume_that_arrived_but_is_not_listening_yet_says_so(capsys, monkeypa
 
     out = resume_overtaken(monkeypatch, capsys, take_it)
     assert "has the microphone" in out and "not listening yet" in out
+
+
+# ------------------------------------------------ one lock for the switches
+# Every writer of control.json reads the whole file and replaces it.
+
+
+def a_pause_lands_inside_the_next_control_write(monkeypatch) -> list[threading.Thread]:
+    """`ears pause`, between the next writer's read of control.json and its
+    replacing of the file."""
+    real = config.write_json_atomic
+    pausing: list[threading.Thread] = []
+
+    def write(path, data):
+        if path == config.control_path() and not pausing:
+            pausing.append(threading.Thread(target=grant.pause, daemon=True))
+            pausing[0].start()
+            pausing[0].join(0.5)  # a writer that holds the lock makes it wait
+        real(path, data)
+
+    monkeypatch.setattr(config, "write_json_atomic", write)
+    return pausing
+
+
+def test_a_pause_during_the_session_start_write_is_kept(monkeypatch):
+    listener = make_listener(monkeypatch)
+    listener.args.input_file = "unused.wav"  # so no indicator is built
+    monkeypatch.setattr(listen.stt, "model_path", lambda cfg: Path("/nonexistent"))
+    monkeypatch.setattr(listen.stt, "model_is_named", lambda cfg: False)
+    pausing = a_pause_lands_inside_the_next_control_write(monkeypatch)
+    assert listener._serve() == listen.EXIT_FATAL  # stops right after the switches
+    pausing[0].join(5.0)
+    assert config.read_control()["paused"] is True
+    assert config.read_json(config.control_path())["session"] == "unit-session"
+
+
+@pytest.mark.parametrize(
+    "argv, key, value",
+    [
+        (["mode", "notes"], "mode", "notes"),
+        (["speaker", "shadow"], "speaker", "shadow"),
+        (["voice", "on"], "speak", True),
+        (["voice", "off"], "speak", False),
+    ],
+)
+def test_a_pause_during_another_commands_write_is_kept(monkeypatch, argv, key, value):
+    monkeypatch.setattr(voice, "warm", lambda: None)
+    monkeypatch.setattr(voice, "hush", lambda: False)
+    pausing = a_pause_lands_inside_the_next_control_write(monkeypatch)
+    assert cli.main(argv) == 0
+    pausing[0].join(5.0)
+    control = config.read_control()
+    assert control["paused"] is True and control[key] == value
+
+
+# ------------------------------------------------- the holder's own grant
+
+
+class QuietSource:
+    name = "stand-in"
+    follows_default = False
+    is_microphone = False
+    opens = 0
+
+    def open(self) -> None:
+        self.opens += 1
+
+    def close(self) -> None:
+        pass
+
+    def read(self, timeout):
+        time.sleep(0.02)
+        return None
+
+
+def right_after_the_grant_is_looked_at(monkeypatch, then) -> None:
+    """Run ``then`` the moment ``grant.lock`` is first let go of."""
+    real = grant._locked
+    done: list[bool] = []
+
+    @contextlib.contextmanager
+    def locked():
+        with real():
+            yield
+        if not done:
+            done.append(True)
+            then()
+
+    monkeypatch.setattr(grant, "_locked", locked)
+
+
+def a_paused_holder_with_its_own_grant(monkeypatch, then):
+    listener = make_listener(monkeypatch)
+    listener.vad = types.SimpleNamespace(reset_states=lambda: None)
+    listener.write_state("paused")
+    config.write_control(paused=True)
+    grant.write(os.getpid(), "unit-session")
+    right_after_the_grant_is_looked_at(monkeypatch, then)
+    source = QuietSource()
+    thread = threading.Thread(target=listener._capture, args=(source,), daemon=True)
+    thread.start()
+    return listener, source, thread
+
+
+def test_a_pause_right_after_the_holder_saw_its_own_grant_wins(monkeypatch):
+    listener, source, thread = a_paused_holder_with_its_own_grant(monkeypatch, grant.pause)
+    try:
+        time.sleep(1.0)
+        assert config.read_control()["paused"] is True
+        assert source.opens == 0
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+
+
+def test_a_resume_elsewhere_right_after_the_holder_saw_its_own_grant_wins(monkeypatch):
+    listener, _source, thread = a_paused_holder_with_its_own_grant(monkeypatch, another_waiter)
+    try:
+        thread.join(3.0)
+        assert not thread.is_alive() and listener._handing_over
+        assert grant.read()["session_id"] == "other", "the newer grant is not removed"
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+
+
+# -------------------------------------------------- a grant gone stale
+
+
+def test_a_grant_whose_pid_now_belongs_to_another_process_is_stale(world):
+    stranger = world.spawn([sys.executable, "-c", "import time; time.sleep(900)"])
+    config.write_json_atomic(
+        config.state_path(stranger.pid),
+        {
+            "pid": stranger.pid,
+            "session_id": "target",
+            "status": "standby",
+            "protocol": grant.PROTOCOL,
+            "queued": True,
+            "process_start": "Thu Jan  1 00:00:00 1970",  # the listener that died
+        },
+    )
+    grant.write(stranger.pid, "target")
+    assert grant.live() is None and grant.read() == {}
+
+
+def test_a_listeners_start_reads_the_same_from_any_environment(monkeypatch):
+    listener = make_listener(monkeypatch)
+    listener.write_state("standby")
+    recorded = config.read_json(config.state_path(os.getpid()))["process_start"]
+    grant.write(os.getpid(), "unit-session")
+    monkeypatch.setenv("TZ", "Pacific/Auckland")
+    monkeypatch.setenv("LC_ALL", "pt_PT.UTF-8")
+    assert recorded and config.process_start(os.getpid()) == recorded
+    assert grant.live() is not None
+
+
+def logged(monkeypatch, listener) -> list[str]:
+    said: list[str] = []
+    monkeypatch.setattr(listener.log, "info", lambda message, *args: said.append(message % args))
+    monkeypatch.setattr(listener.log, "warning", lambda message, *args: said.append(message % args))
+    return said
+
+
+def test_the_wait_for_a_target_that_never_queues_has_an_end(monkeypatch):
+    listener = make_listener(monkeypatch)
+    said = logged(monkeypatch, listener)
+    monkeypatch.setattr(listen, "HANDOVER_TARGET_S", 0.4, raising=False)
+    assert listener._lock.try_acquire()
+    config.write_control(paused=True)
+    a_waiter_that_is(queued=False)
+    leaving, result = letting_go(listener)
+    try:
+        leaving.join(4.0)
+        assert result == [False]
+        assert not lock_is_free() and grant.read() == {}
+        assert config.read_control()["paused"] is True
+        assert len([m for m in said if "waiting for" in m]) == 1
+        assert len([m for m in said if "did not queue" in m]) == 1
+    finally:
+        listener.stop.set()
+        leaving.join(3.0)
+        listener._lock.release()
+
+
+def test_a_newer_resume_gets_the_whole_wait(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_TARGET_S", 2.0, raising=False)
+    assert listener._lock.try_acquire()
+    other = a_waiter_that_is(queued=False)
+    leaving, result = letting_go(listener)
+    try:
+        time.sleep(1.2)
+        grant.write(other, "other")  # asked again
+        time.sleep(1.2)
+        assert leaving.is_alive() and grant.read(), "the first one's time is not its time"
+        leaving.join(4.0)
+        assert result == [False]
+    finally:
+        listener.stop.set()
+        leaving.join(3.0)
+        listener._lock.release()
+
+
+def test_a_holder_listens_again_when_the_target_never_queues(world):
+    a, c, pollers, _target = a_holder_in_mid_handover(world)
+    wait_for(lambda: a.status == "listening", 25, "the holder to give up and listen again")
+    assert not lock_is_free() and grant.read() == {}
+    assert c.status == "standby" and c.events() == []
+    assert won_by_pollers(world, pollers) == []
+
+
+# ------------------------------------------------- one speech server at most
+
+
+class Gated:
+    """A speech server that fails once and then restarts slowly."""
+
+    pid = 0
+
+    def __init__(self, gate_in: str) -> None:
+        self.gate_in = gate_in  # "stop" or "start"
+        self.reached, self.opened = threading.Event(), threading.Event()
+        self.starting = False
+        self.started = 0
+
+    def transcribe(self, samples):
+        raise stt.SttError("not answering")
+
+    def _gate(self, where: str) -> None:
+        if where == self.gate_in and not self.reached.is_set():
+            self.reached.set()
+            assert self.opened.wait(10)
+
+    def stop(self) -> None:
+        self._gate("stop")
+
+    def start(self) -> None:
+        self.started += 1
+        self.starting = True
+        try:
+            self._gate("start")
+        finally:
+            self.starting = False
+
+    def kill(self) -> None:
+        if self.starting:
+            self.opened.set()  # as the real start() ends when its process dies
+
+
+def a_worker_restarting(monkeypatch, gate_in: str):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_DRAIN_S", 0.2)
+    server = listener.server = Gated(gate_in)
+    worker = threading.Thread(target=listener._transcribe, args=(None,), daemon=True)
+    worker.start()
+    assert server.reached.wait(5.0)
+    retiring = threading.Thread(target=listener._retire, daemon=True)
+    retiring.start()
+    time.sleep(0.8)  # past the drain
+    return listener, server, worker, retiring
+
+
+def test_a_retiring_holder_does_not_restart_its_speech_server(monkeypatch):
+    listener, server, worker, retiring = a_worker_restarting(monkeypatch, "stop")
+    server.opened.set()
+    worker.join(5.0)
+    retiring.join(5.0)
+    assert not worker.is_alive() and not retiring.is_alive()
+    assert server.started == 0
+    assert listener.stream.getvalue() == ""
+
+
+def test_retiring_ends_a_restart_already_under_way(monkeypatch):
+    listener, server, worker, retiring = a_worker_restarting(monkeypatch, "start")
+    try:
+        retiring.join(3.0)
+        assert not retiring.is_alive() and not server.starting
+        worker.join(3.0)
+        assert listener.stream.getvalue() == "", "not a failure to tell the model about"
+    finally:
+        server.opened.set()
+
+
+# ------------------------------------------------ what a new session is told
+
+
+@pytest.mark.parametrize("status", ["paused", "starting", "listening"])
+def test_a_session_waiting_on_a_paused_microphone_is_told_both(
+    capsys, monkeypatch, in_session, status
+):
+    listener_state(os.getpid(), claude_pid=999999, session_id="theirs", status=status)
+    config.write_control(paused=True)
+    out = context(capsys, monkeypatch)
+    told = out["hookSpecificOutput"]["additionalContext"]
+    for needle in (
+        "waiting list",
+        "stays closed until `ears resume` is run",
+        "Run it only when the user asks",
+    ):
+        assert needle in told
+    shown = out["systemMessage"]
+    assert "standby" in shown and "paused" in shown and "ears resume" in shown
+
+
+@pytest.mark.parametrize("status", ["listening", "paused", "starting", "error"])
+def test_a_session_is_in_standby_whatever_the_holder_is_doing(
+    capsys, monkeypatch, in_session, status
+):
+    listener_state(os.getpid(), claude_pid=999999, session_id="theirs", status=status)
+    out = context(capsys, monkeypatch)
+    assert "standby" in out["systemMessage"]
+    assert cli.STANDBY_NOTE in out["hookSpecificOutput"]["additionalContext"]
+
+
+# ------------------------------------------------------- an ending session
+
+
+def test_a_stop_while_retiring_does_not_use_up_the_sessions_own_grant(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listener, "_relay_signals", lambda fd: None)
+    monkeypatch.setattr(listener, "_watchdog", lambda: None)  # it would end pytest
+    monkeypatch.setattr(listen.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(listen.signal, "set_wakeup_fd", lambda *a, **k: None)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ATTENDED", raising=False)
+
+    class Ending(Server):
+        def stop(self) -> None:  # the session ends while the server is stopping
+            super().stop()
+            config.write_control(paused=True)
+            grant.write(os.getpid(), "unit-session")
+            listener.stop.set()
+
+    def serve(granted):
+        listener.write_state("standby", detail="handing the microphone over")
+        listener.server = Ending()
+        listener._retire()
+        return None
+
+    monkeypatch.setattr(listener, "_serve", serve)
+    assert listener.run() == 0
+    assert config.read_control()["paused"] is True
+    assert grant.read() == {}
+
+
+def test_an_ending_holder_still_lets_go_to_a_waiting_target(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_SETTLE_S", 0.1)
+    assert listener._lock.try_acquire()
+    try:
+        a_waiter_that_is(queued=True)
+        listener.stop.set()
+        assert listener._let_go() is None
+        assert lock_is_free()
+    finally:
+        listener._lock.release()

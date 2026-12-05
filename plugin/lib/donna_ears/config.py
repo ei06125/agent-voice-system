@@ -232,6 +232,8 @@ def read_control() -> dict:
 
 
 def write_control(**changes: object) -> dict:
+    """Read, change and replace control.json. Only for grant.py, under
+    ``run/grant.lock``: without it, a writer undoes another's change."""
     data = read_json(control_path())
     data.update(changes)
     data["updated_at"] = time.time()
@@ -263,6 +265,23 @@ def _process_name(pid: int) -> str:
             text=True,
             timeout=5,
             check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def process_start(pid: int) -> str:
+    """When process ``pid`` started, "" if that cannot be told. It tells a
+    process from a later one that was given the same pid. The locale and time
+    zone are fixed, so that every process reads the same text."""
+    try:
+        return subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""

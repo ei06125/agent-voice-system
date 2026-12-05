@@ -7,9 +7,12 @@ holds the lock. A grant for a listener that can no longer use it (gone, or not
 one that knows about grants) is stale, and whoever reads it removes it.
 
 Every read-then-change happens under ``run/grant.lock``, so that removing an
-old grant cannot remove a newer one, and `ears pause` cannot fall between a
-grant being taken and its unpause being written. Never use this module from a
-signal handler.
+old grant cannot remove a newer one. So does every write of ``control.json``,
+by the listener or a command: each replaces the whole file, and `ears pause`
+must not be undone by one that read it earlier. The lock does not re-enter;
+inside it, write with ``config.write_control``. Where both are held,
+``mic.lock`` is taken first: never wait for it inside this one. Never use this
+module from a signal handler.
 
 Standard library only: the CLI imports it.
 """
@@ -65,6 +68,12 @@ def _usable(granted: dict) -> bool:
     if not config.pid_alive(pid):
         return False
     state = config.read_json(config.state_path(pid))
+    # A killed listener leaves its state behind, and its pid may be given to an
+    # unrelated process.
+    recorded = state.get("process_start")
+    started = config.process_start(pid) if recorded else ""
+    if started and started != recorded:
+        return False
     return (
         understands(state)
         and names(granted, pid, str(state.get("session_id")))
@@ -124,27 +133,55 @@ def take(pid: int, session_id: str, log: logging.Logger | None = None) -> str:
 
 
 def let_go(
-    pid: int, session_id: str, release: Callable[[], None], log: logging.Logger | None = None
+    pid: int,
+    session_id: str,
+    release: Callable[[], None],
+    *,
+    leaving: Callable[[], bool],
+    overdue: Callable[[dict], bool],
+    log: logging.Logger | None = None,
 ) -> str:
     """For the holder, its device closed: call ``release`` on ``mic.lock`` only
     if, at this very moment, the grant names another listener that is waiting
     for it. Anything else would give the microphone to whoever came first.
 
-    ``"released"``. ``"wait"``: it names one that is not waiting yet. ``"mine"``:
-    it names the holder, and is used up. ``"none"``: there is no grant any more.
+    ``"released"``. ``"wait"``: it names one that is not waiting yet.
+    ``"expired"``: ``overdue`` says that one has had long enough; the grant is
+    withdrawn. ``"mine"``: it names the holder, and is used up. ``"leaving"``:
+    it names a holder that is ending, and is left unused. ``"none"``: there is
+    no grant any more.
     """
     with _locked():
         granted = _current(log)
         if granted is None:
             return "none"
         if names(granted, pid, session_id):
+            if leaving():
+                return "leaving"  # a departing listener unpauses nothing
             config.write_control(paused=False)
             _remove()
             return "mine"
         if not config.read_json(config.state_path(granted["pid"])).get("queued"):
-            return "wait"
+            if not overdue(granted):
+                return "wait"
+            _remove()
+            return "expired"
         release()
         return "released"
+
+
+def start_session(session_id: str, **switches: object) -> None:
+    """Give a session that starts serving its configured switches, unless they
+    are already this session's. ``paused`` is not one of them."""
+    with _locked():
+        if config.read_json(config.control_path()).get("session") != session_id:
+            config.write_control(session=session_id, **switches)
+
+
+def set_control(**changes: object) -> None:
+    """A runtime switch set by a command."""
+    with _locked():
+        config.write_control(**changes)
 
 
 def pause() -> None:

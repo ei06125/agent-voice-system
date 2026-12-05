@@ -31,6 +31,14 @@ STANDBY_NOTE = (
     "`ears status` shows who has it.\n"
 )
 
+STANDBY_PAUSED_NOTE = (
+    "\nRight now another Claude Code session holds the microphone, and it is paused. This "
+    "session is on the waiting list: it hears nothing, and the microphone stays closed until "
+    "`ears resume` is run, even if that session ends and this one takes over. `ears resume` in "
+    "this session also takes the microphone away from that session. Run it only when the user "
+    "asks. `ears status` shows who has it.\n"
+)
+
 PAUSED_NOTE = (
     "\nRight now the microphone is paused, so nothing is heard until `ears resume` is run. "
     "Run it only when the user asks.\n"
@@ -319,7 +327,7 @@ def cmd_mode(args) -> int:
         )
         print(f"ears: mode is {current}")
         return 0
-    config.write_control(mode=args.mode)
+    grant.set_control(mode=args.mode)
     cfg = config.load()
     if args.mode == "notes":
         print(
@@ -353,7 +361,7 @@ def cmd_speaker(args) -> int:
         print(f"ears: speaker check is {SPEAKER_HELP[current]}")
         print("      " + _voiceprint_line())
         return 0
-    config.write_control(speaker=args.speaker)
+    grant.set_control(speaker=args.speaker)
     print(f"ears: speaker check {SPEAKER_HELP[args.speaker]}")
     if args.speaker != "off":
         print("      " + _voiceprint_line())
@@ -425,7 +433,7 @@ def cmd_voice(args) -> int:
 
     cfg = config.load()
     if args.action == "on":
-        config.write_control(speak=True)
+        grant.set_control(speak=True)
         if str(cfg["voice_engine"]).lower() != "say":
             try:
                 voice.warm()  # so the first reply does not wait for the model
@@ -433,7 +441,7 @@ def cmd_voice(args) -> int:
                 print(f"ears: {exc}; the macOS voice will be used instead.")
         print("ears: " + _voice_line(cfg) + '. `ears say "..."` speaks.')
     elif args.action == "off":
-        config.write_control(speak=False)
+        grant.set_control(speak=False)
         voice.hush()
         print("ears: spoken replies off.")
     elif args.action == "stop":
@@ -572,28 +580,27 @@ def cmd_context(args) -> int:  # noqa: ARG001
     source = hook.get("source", "startup")
     listeners = config.listeners()
     mine = _mine(listeners)
-    other = next(
-        (
-            item
-            for item in listeners
-            if item is not mine and item.get("status") in ("listening", "paused")
-        ),
-        None,
-    )
+    other = _active([item for item in listeners if item is not mine])
     cfg = config.load()
     # At startup the listener has not yet reset the switches for this session.
     speak = bool(cfg["speak"]) if source == "startup" else _speak_setting(cfg)
     paused = config.read_control()["paused"]  # outlasts the session that paused
-    context = (
-        protocol()
-        + (STANDBY_NOTE if other else PAUSED_NOTE if paused else "")
-        + f"\nSpoken replies are {'ON' if speak else 'OFF'} right now.\n"
-    )
+    if other:
+        note = STANDBY_PAUSED_NOTE if paused else STANDBY_NOTE
+    else:
+        note = PAUSED_NOTE if paused else ""
+    context = protocol() + note + f"\nSpoken replies are {'ON' if speak else 'OFF'} right now.\n"
     out: dict = {
         "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}
     }
     if source in ("startup", "resume"):
-        if other:
+        if other and paused:
+            out["systemMessage"] = (
+                "donna ears: standby, and the microphone is paused - another Claude Code session "
+                "holds it, and it stays closed until `ears resume` (run here, it takes the "
+                "microphone)"
+            )
+        elif other:
             out["systemMessage"] = (
                 "donna ears: standby - another Claude Code session holds the microphone "
                 "(`ears resume` takes it)"

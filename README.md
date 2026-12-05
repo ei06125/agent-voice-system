@@ -288,7 +288,9 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   delivers what it has heard, closes the device, stops its speech server and
   goes to wait. A session without a listener cannot take the microphone. If
   the session that asked goes away, or `ears pause` withdraws the request,
-  before the microphone has moved, the holder keeps it.
+  before the microphone has moved, the holder keeps it. It also keeps it, and
+  withdraws the request, if the asking listener has not started to wait for it
+  within 10 seconds.
 - When the holder ends and nobody has asked, a waiting session takes over. If
   the microphone was paused it stays paused, closed, until `ears resume` is run
   somewhere, even when that is in a session started days later. `ears pause`

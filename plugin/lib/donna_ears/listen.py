@@ -47,6 +47,7 @@ STOP_DEADLINE_S = 5.0
 
 # Handing the microphone to another session (`ears resume` there).
 HANDOVER_DRAIN_S = 4.0  # at most this long for the transcription still in flight
+HANDOVER_TARGET_S = 10.0  # for the other listener to queue, before its resume is withdrawn
 HANDOVER_SETTLE_S = 2.0  # after letting go of the lock: how long for it to be taken
 YIELD_S = 0.1  # a waiter that got a lock meant for another stays away this long
 
@@ -118,9 +119,12 @@ class Listener:
         self.owner_pid = int(os.environ.get("CLAUDE_PID") or 0) or os.getppid()
         self.session_id = os.environ.get("CLAUDE_CODE_SESSION_ID") or f"manual-{os.getpid()}"
         self.started_at = time.time()
+        self.process_start = config.process_start(os.getpid())
         self.batcher = Batcher(cfg)
         self.transcript = TranscriptLog(self.session_id)
         self.server: stt.WhisperServer | None = None
+        self._server_lock = threading.Lock()  # a restart of it excludes handing over
+        self._retiring = False
         self.vad = None
         self._stt_queue: queue.Queue = queue.Queue(maxsize=64)
         self._errors: dict[str, float] = {}
@@ -162,6 +166,7 @@ class Listener:
             self._state.update(
                 pid=os.getpid(),
                 protocol=grant.PROTOCOL,
+                process_start=self.process_start,
                 claude_pid=self.owner_pid,
                 session_id=self.session_id,
                 started_at=self.started_at,
@@ -364,19 +369,49 @@ class Listener:
         """Release the microphone lock to the listener `ears resume` named,
         once it is waiting for it. The device is already closed.
 
-        None when released (or asked to stop meanwhile). Otherwise the lock is
-        kept and this listener serves again: True when `ears resume` has since
-        run here, False when the grant has gone (its listener died, or `ears
-        pause` withdrew it) and ``control.json`` says whether to listen.
+        None when released, or when this listener is ending. Otherwise the lock
+        is kept and this listener serves again: True when `ears resume` has
+        since run here, False when the grant has gone (its listener died or did
+        not queue in time, or `ears pause` withdrew it) and ``control.json``
+        says whether to listen.
         """
+        waiting_for: dict = {}
+        deadline = 0.0
+
+        def overdue(granted: dict) -> bool:
+            nonlocal waiting_for, deadline
+            if granted != waiting_for:  # a newer resume gets the whole time
+                waiting_for, deadline = granted, time.monotonic() + HANDOVER_TARGET_S
+                self.log.info(
+                    "handover: waiting for pid %s to queue for the microphone", granted["pid"]
+                )
+            return time.monotonic() >= deadline
+
         while True:
-            verdict = grant.let_go(os.getpid(), self.session_id, self._lock.release, self.log)
+            verdict = grant.let_go(
+                os.getpid(),
+                self.session_id,
+                self._lock.release,
+                leaving=self._stopping,
+                overdue=overdue,
+                log=self.log,
+            )
             if verdict != "wait":
                 break
             if self.stop.wait(0.05) or self._stopping():
                 return None
+        if verdict == "leaving":
+            return None
         if verdict == "mine":
             return True
+        if verdict == "expired":
+            self.log.warning(
+                "handover: pid %s did not queue within %.0f s: resume withdrawn, "
+                "the microphone stays here",
+                waiting_for["pid"],
+                HANDOVER_TARGET_S,
+            )
+            return False
         if verdict == "none":
             self.log.info("handover: called off, the microphone stays here")
             return False
@@ -410,13 +445,12 @@ class Listener:
         # one left behind. A listener that is restarted within a session keeps
         # what the user chose in it. Paused stays paused whoever takes over:
         # only `ears resume` (a grant, taken before this) opens it again.
-        if config.read_json(config.control_path()).get("session") != self.session_id:
-            config.write_control(
-                mode=str(self.cfg["mode"]),
-                speak=bool(self.cfg["speak"]),
-                speaker=str(self.cfg["speaker"]),
-                session=self.session_id,
-            )
+        grant.start_session(
+            self.session_id,
+            mode=str(self.cfg["mode"]),
+            speak=bool(self.cfg["speak"]),
+            speaker=str(self.cfg["speaker"]),
+        )
         if granted:
             self.log.info("grant: `ears resume` gave this session the microphone")
         self._handing_over = False
@@ -446,6 +480,7 @@ class Listener:
             except (stt.SttError, subprocess.SubprocessError, OSError) as exc:
                 return self._fatal(f"could not download the speech model: {exc}")
 
+        self._retiring = False
         self.server = stt.WhisperServer(self.cfg, self.log)
         try:
             self.server.start()
@@ -483,6 +518,7 @@ class Listener:
     def _retire(self) -> None:
         """Stop serving, the source already closed: finish what was heard,
         deliver it and stop the speech server."""
+        self._retiring = True  # no restart of the speech server from here on
         segments = self._stt_queue
         deadline = time.monotonic() + HANDOVER_DRAIN_S
         while segments.unfinished_tasks and time.monotonic() < deadline:
@@ -501,7 +537,15 @@ class Listener:
             segments.task_done()
         segments.put(None)  # ends the worker
         self._flush()
-        server, self.server = self.server, None
+        # A restart begun before this is ended, not waited out: a start-up can
+        # take minutes, and the next holder must not meet a second server.
+        while not self._server_lock.acquire(timeout=0.1):
+            if self.server:
+                self.server.kill()
+        try:
+            server, self.server = self.server, None
+        finally:
+            self._server_lock.release()
         if server:
             server.stop()
 
@@ -543,15 +587,13 @@ class Listener:
 
             if now >= next_control:
                 next_control = now + 0.3
-                granted = grant.live(self.log)
-                if granted:
-                    if grant.names(granted, os.getpid(), self.session_id):
-                        grant.resume_holder()
-                    else:
-                        self.log.info("handover: `ears resume` ran in another session")
-                        self._submit(segmenter.flush(time.time()))
-                        self._handing_over = True
-                        break
+                # Looked at and used up in one step: a later pause or resume
+                # must not be undone.
+                if grant.take(os.getpid(), self.session_id, self.log) == "other":
+                    self.log.info("handover: `ears resume` ran in another session")
+                    self._submit(segmenter.flush(time.time()))
+                    self._handing_over = True
+                    break
                 control = config.read_control()
                 self._apply_control(control)
                 if control["paused"] != paused:
@@ -772,21 +814,29 @@ class Listener:
         server = self.server
         if server is None:
             return "", ""  # handed over
+
+        def over() -> bool:
+            """Done with this server: no restart of it, and nothing to report."""
+            return self._stopping() or self._retiring or self.server is not server
+
         try:
             return server.transcribe(samples)
         except stt.SttError as exc:
-            if self._stopping() or self.server is not server:
+            if over():
                 return "", ""
             self.log.warning("transcription failed, restarting whisper-server: %s", exc)
         try:
-            server.stop()
-            server.start()
-            if self.server is not server:
-                server.stop()  # handed over while it was starting
-                return "", ""
+            with self._server_lock:
+                if over():
+                    return "", ""
+                server.stop()
+                if over():
+                    return "", ""
+                server.start()
             return server.transcribe(samples)
         except stt.SttError as exc:
-            self.error_once("stt", f"speech recognition is failing: {exc}")
+            if not over():
+                self.error_once("stt", f"speech recognition is failing: {exc}")
             return "", ""
 
     def _stt_worker(self, server, segments: queue.Queue) -> None:
