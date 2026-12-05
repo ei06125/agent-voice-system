@@ -110,8 +110,9 @@ def test_pause_sets_the_switch_the_listener_watches(capsys, no_claude):
     assert "cannot be heard" in out
 
 
-def test_resume_clears_the_switch(capsys, no_claude):
-    fake_listener(os.getpid())
+def test_resume_clears_the_switch(capsys, monkeypatch):
+    monkeypatch.setenv("CLAUDE_PID", "4242")
+    fake_listener(os.getpid(), claude_pid=4242)  # run in the holder's own session
     config.write_control(paused=True)
     code, out = run(capsys, "resume")
     assert code == 0

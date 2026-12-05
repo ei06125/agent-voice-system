@@ -115,6 +115,14 @@ def lock_path() -> Path:
     return run_dir() / "mic.lock"
 
 
+def grant_path() -> Path:
+    return run_dir() / "mic-grant.json"
+
+
+def grant_lock_path() -> Path:
+    return run_dir() / "grant.lock"
+
+
 def voice_state_path() -> Path:
     return run_dir() / "voice.json"
 

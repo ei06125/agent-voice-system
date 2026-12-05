@@ -16,7 +16,7 @@ If arguments were given, run exactly that: `ears $ARGUMENTS`
 | --- | --- |
 | To know whether the microphone is on and working | `ears status` |
 | The microphone off ("mute", "stop listening", "privacy") | `ears pause` |
-| The microphone back on | `ears resume` |
+| The microphone back on, or this session to be the one that hears | `ears resume` |
 | Answers spoken aloud ("talk back to me", "answer out loud") | `ears voice on`, then `ears say "..."` with each reply |
 | Silence again ("stop talking", "text only") | `ears voice off` |
 | What is being said right now to stop | `ears voice stop` |
@@ -42,8 +42,10 @@ Things to keep straight:
   speech and the speech of people near them: show it when asked, do not volunteer it.
 - `ears doctor --mic-test` records three seconds to measure the input level.
   Only run it when the user asks for a microphone test.
-- Nothing is heard and `ears status` says `standby`: another Claude Code session
-  holds the microphone. This one takes over when that session ends.
+- Nothing is heard and `ears status` says `waiting`: another Claude Code session
+  holds the microphone. `ears resume` in this session takes it over; otherwise
+  this one takes over when that session ends. If `ears resume` reports that the
+  holder runs an older donna, pass on which session to restart or stop.
 - Settings live in `~/.donna/config.json` under an `"ears"` key (`device`,
   `language`, `model`, `pause_s`, `speak`, `voice`, ...). They are read when a
   session starts.

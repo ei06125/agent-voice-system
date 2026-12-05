@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, config
+from . import __version__, config, grant
 
 # What the model is told at the start of every session. A notification from a
 # monitor is, to the model, anonymous background output: this text is what
@@ -26,8 +26,16 @@ PROTOCOL_FILE = Path(__file__).with_name("protocol.md")
 
 STANDBY_NOTE = (
     "\nRight now another Claude Code session holds the microphone, so this session hears "
-    "nothing. It takes over automatically if that session ends. `ears status` shows who has it.\n"
+    "nothing. `ears resume` in this session takes the microphone; otherwise it takes over "
+    "automatically if that session ends. `ears status` shows who has it.\n"
 )
+
+PAUSED_NOTE = (
+    "\nRight now the microphone is paused, so nothing is heard until `ears resume` is run. "
+    "Run it only when the user asks.\n"
+)
+
+HANDOVER_WAIT_S = 5.0  # how long `ears resume` waits for the microphone to arrive
 
 
 def protocol() -> str:
@@ -59,24 +67,26 @@ def _ancestors(limit: int = 8) -> list[int]:
     return found
 
 
-def _mine(listeners: list[dict]) -> dict | None:
-    """The listener that belongs to the Claude Code session running this command."""
+def _own(listeners: list[dict]) -> list[dict]:
+    """The listeners of the Claude Code session running this command."""
     claude_pid = os.environ.get("CLAUDE_PID", "")
     if claude_pid.isdigit():
-        for listener in listeners:
-            if int(listener.get("claude_pid") or 0) == int(claude_pid):
-                return listener
+        found = [item for item in listeners if int(item.get("claude_pid") or 0) == int(claude_pid)]
+        if found:
+            return found
     if listeners:
         above = set(_ancestors())
-        for listener in listeners:
-            if int(listener.get("claude_pid") or 0) in above:
-                return listener
+        found = [item for item in listeners if int(item.get("claude_pid") or 0) in above]
+        if found:
+            return found
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if session:
-        for listener in listeners:
-            if listener.get("session_id") == session:
-                return listener
-    return None
+    return [item for item in listeners if session and item.get("session_id") == session]
+
+
+def _mine(listeners: list[dict]) -> dict | None:
+    """This session's listener: the one with the microphone, if it has several."""
+    own = _own(listeners)
+    return _active(own) or (own[0] if own else None)
 
 
 def _ago(seconds: float) -> str:
@@ -92,13 +102,17 @@ def _describe(listener: dict) -> str:
     now = time.time()
     status = listener.get("status", "unknown")
     detail = listener.get("detail", "")
-    head = f"ears: {status}"
+    head = "ears: " + ("waiting" if status == "standby" else status)
     if status == "listening":
         head += f' ({listener.get("mode", "live")}) on "{listener.get("device", "?")}"'
     elif status == "paused":
         head += " - microphone closed; `ears resume` reopens it"
     if detail:
         head += f" - {detail}"
+    if status == "standby":
+        granted = grant.read()
+        if grant.names(granted, listener.get("pid"), listener.get("session_id")):
+            head += " - first in line: resume requested"
     last_voice = float(listener.get("last_voice_at") or 0)
     lines = [
         head,
@@ -168,21 +182,28 @@ def cmd_status(args) -> int:
     return 0
 
 
-def _wait_for(status: str, timeout: float = 2.0) -> bool:
+def _wait_for(status: str, timeout: float = 2.0, pid: int = 0) -> bool:
+    """Until the listener holding the microphone, or listener ``pid``, says so."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        active = _active(config.listeners())
-        if active and active.get("status") == status:
+        listeners = config.listeners()
+        if pid:
+            found = next((item for item in listeners if item.get("pid") == pid), None)
+        else:
+            found = _active(listeners)
+        if found and found.get("status") == status:
             return True
         time.sleep(0.1)
     return False
 
 
 def cmd_pause(args) -> int:  # noqa: ARG001
-    if not _active(config.listeners()):
+    listeners = config.listeners()
+    # With no holder for a moment, a resume may still be waiting to be taken.
+    if not _active(listeners) and not (listeners and grant.live()):
         print("ears: no active listener to pause.")
         return 1
-    config.write_control(paused=True)
+    grant.pause()
     confirmed = _wait_for("paused")
     print(
         "ears: paused - the microphone is closed"
@@ -192,13 +213,72 @@ def cmd_pause(args) -> int:  # noqa: ARG001
     return 0
 
 
+def _cwd(pid: int) -> str:
+    try:
+        out = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return next((line[1:] for line in out.splitlines() if line.startswith("n")), "")
+
+
+def _old_holder_message(holder: dict) -> str:
+    who = f"session {str(holder.get('session_id', '?'))[:8]}"
+    claude_pid = int(holder.get("claude_pid") or 0)
+    if claude_pid:
+        cwd = _cwd(claude_pid)
+        who += f" (Claude pid {claude_pid}" + (f", in {cwd})" if cwd else ")")
+    return (
+        f"ears: {who} holds the microphone and runs an older donna that cannot hand it over.\n"
+        "      Restart that session, or run `ears stop` in it, to let go. This session is first "
+        "in line."
+    )
+
+
 def cmd_resume(args) -> int:  # noqa: ARG001
-    if not _active(config.listeners()):
-        print("ears: no active listener to resume.")
+    """The microphone goes to the session this runs in."""
+    listeners = config.listeners()
+    mine = _mine(listeners)
+    if not mine:
+        if not _active(listeners):
+            print("ears: no active listener to resume.")
+        else:
+            print(
+                "ears: no listener is running for this session, so it cannot take the "
+                "microphone. Run `ears resume` in the session that should hear."
+            )
         return 1
-    config.write_control(paused=False)
-    confirmed = _wait_for("listening", timeout=4.0)
-    print("ears: listening again." if confirmed else "ears: resume requested; check `ears status`.")
+    if _active([mine]):
+        grant.resume_holder()
+        confirmed = _wait_for("listening", timeout=4.0, pid=mine["pid"])
+        print(
+            "ears: listening again."
+            if confirmed
+            else "ears: resume requested; check `ears status`."
+        )
+        return 0
+    if mine.get("detail") == grant.UNATTENDED:
+        print("ears: this session is unattended; its listener never opens the microphone.")
+        return 1
+    if not grant.understands(mine):
+        print(
+            "ears: this session's listener runs an older donna that cannot take the "
+            "microphone over; restart this session first."
+        )
+        return 1
+    grant.write(mine["pid"], mine["session_id"])
+    holder = _active([item for item in listeners if item is not mine])
+    if holder and not grant.understands(holder):
+        print(_old_holder_message(holder))
+    elif _wait_for("listening", timeout=HANDOVER_WAIT_S, pid=mine["pid"]):
+        print("ears: listening - this session has the microphone.")
+    else:
+        print("ears: resume requested; this session is first in line. Check `ears status`.")
     return 0
 
 
@@ -474,9 +554,10 @@ def cmd_context(args) -> int:  # noqa: ARG001
     cfg = config.load()
     # At startup the listener has not yet reset the switches for this session.
     speak = bool(cfg["speak"]) if source == "startup" else _speak_setting(cfg)
+    paused = config.read_control()["paused"]  # outlasts the session that paused
     context = (
         protocol()
-        + (STANDBY_NOTE if other else "")
+        + (STANDBY_NOTE if other else PAUSED_NOTE if paused else "")
         + f"\nSpoken replies are {'ON' if speak else 'OFF'} right now.\n"
     )
     out: dict = {
@@ -485,7 +566,12 @@ def cmd_context(args) -> int:  # noqa: ARG001
     if source in ("startup", "resume"):
         if other:
             out["systemMessage"] = (
-                "donna ears: standby - another Claude Code session holds the microphone"
+                "donna ears: standby - another Claude Code session holds the microphone "
+                "(`ears resume` takes it)"
+            )
+        elif paused:
+            out["systemMessage"] = (
+                "donna ears: paused - the microphone stays closed until `ears resume`"
             )
         else:
             out["systemMessage"] = (
