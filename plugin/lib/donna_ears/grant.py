@@ -8,8 +8,10 @@ one that knows about grants) is stale, and whoever reads it removes it.
 
 A grant counts for another listener only once the process it names is confirmed
 to be the one that wrote the state: its pid may since have been given to an
-unrelated process. While that cannot be told, nobody hands over or yields to it.
-The lookup runs ``ps``, which can stall, so never inside ``run/grant.lock``.
+unrelated process. While that cannot be told, no listener that knows about
+grants opens the microphone anew: the holder keeps it and does not hand over,
+and a waiting listener does not serve. The lookup runs ``ps``, which can stall,
+so never inside ``run/grant.lock``.
 
 Every read-then-change happens under ``run/grant.lock``, so that removing an
 old grant cannot remove a newer one. So does every write of ``control.json``,
@@ -38,8 +40,8 @@ PROTOCOL = 2
 
 UNATTENDED = "unattended session"  # the state detail of a listener that never listens
 
-LOOKUP_RETRY_S = 2.0  # after a failed lookup, how long before it is tried again
-_failed: tuple[tuple, float] = ((), 0.0)  # the grant that could not be checked, until when
+LOOKUP_RETRY_S = 2.0  # how long a lookup stands, before the process is asked about again
+_looked: tuple[tuple, float, str] = ((), 0.0, "")  # the grant, until when, what was read
 _reported = False  # a lookup that fails is logged once
 
 
@@ -103,52 +105,58 @@ def _judge(granted: dict, state: dict, me: tuple[int, str] | None, started: str)
         and state.get("detail") != UNATTENDED
     ):
         return "stale"
-    recorded = state.get("process_start")
-    if not recorded or (me and names(granted, *me)):  # nothing to doubt about oneself
+    if me and names(granted, *me):  # nothing to doubt about oneself
         return "usable"
-    if not started:
+    recorded = state.get("process_start")
+    if not recorded or not started:
         return "unverified"
     return "usable" if started == recorded else "stale"
 
 
-def _look_up(granted: dict, log: logging.Logger | None) -> str:
+def _look_up(granted: dict, log: logging.Logger | None, *, fresh: bool) -> str:
     """When the process the grant names started, "" if that cannot be told.
-    Call without ``grant.lock``."""
-    global _failed, _reported
+    Call without ``grant.lock``.
+
+    What was read stands for ``LOOKUP_RETRY_S``, so that listeners that look
+    several times a second do not run ``ps`` each time. With ``fresh``, only a
+    failure stands: an earlier success must not be what lets the microphone go.
+    """
+    global _looked, _reported
     pid = _pid(granted)
     key = (pid, granted.get("created_at"))
-    if _failed[0] == key and time.monotonic() < _failed[1]:
-        return ""
+    looked, until, started = _looked
+    if looked == key and time.monotonic() < until and not (fresh and started):
+        return started
     started = config.process_start(pid)
-    if not started:
-        _failed = (key, time.monotonic() + LOOKUP_RETRY_S)
-        if log and not _reported and config.pid_alive(pid):
-            _reported = True
-            log.warning(
-                "grant: cannot read when pid %s started (%s): not handing the microphone to it",
-                pid,
-                config.PS,
-            )
+    _looked = (key, time.monotonic() + LOOKUP_RETRY_S, started)
+    if not started and log and not _reported and config.pid_alive(pid):
+        _reported = True
+        log.warning(
+            "grant: cannot read when pid %s started (%s): not handing the microphone to it",
+            pid,
+            config.PS,
+        )
     return started
 
 
 @contextlib.contextmanager
-def _standing(me: tuple[int, str] | None, log: logging.Logger | None, *, if_queued: bool = False):
+def _standing(me: tuple[int, str] | None, log: logging.Logger | None, *, releasing: bool = False):
     """``grant.lock`` held, yield the grant, the state of the listener it names
     and the verdict on them (``_judge``), a stale grant already removed.
 
     The process is looked up before the lock is taken; what was looked at is
     then read again, and the whole thing redone if it changed. ``me`` is the
-    listener asking, which need not look itself up. ``if_queued``: only a
-    listener that is waiting for the microphone needs to be looked up.
+    listener asking, which need not look itself up. ``releasing``: the caller
+    may let go of the microphone, so only a listener that is waiting for it is
+    looked up, and afresh.
     """
     while True:
         seen = read()
         state = _state_of(seen)
-        wanted = not if_queued or state.get("queued")
+        wanted = state.get("process_start") and (not releasing or state.get("queued"))
         started = ""
         if wanted and _judge(seen, state, me, "") == "unverified":
-            started = _look_up(seen, log)
+            started = _look_up(seen, log, fresh=releasing)
         with _locked():
             granted = read()
             now = _state_of(granted)
@@ -200,12 +208,15 @@ def take(
 
     ``"mine"``: the grant named it; it is used up and the microphone unpaused.
     ``"leaving"``: it names a listener that is ending, and is left unused.
-    ``"other"``: the microphone is for someone else. ``"none"``: no grant that
-    can be acted on.
+    ``"other"``: the microphone is for someone else. ``"unverified"``: it names
+    someone else who cannot be confirmed; a waiting listener must not serve,
+    and a holder does not hand over. ``"none"``: no grant.
     """
     if not config.grant_path().exists():
         return "none"
     with _standing((pid, session_id), log) as (granted, _state, verdict):
+        if verdict == "unverified":
+            return "unverified"
         if verdict != "usable":
             return "none"
         if not names(granted, pid, session_id):
@@ -230,13 +241,14 @@ def let_go(
     if, at this very moment, the grant names another listener that is waiting
     for it. Anything else would give the microphone to whoever came first.
 
-    ``"released"``. ``"wait"``: it names one that is not waiting yet, or that
-    cannot be checked. ``"expired"``: ``overdue`` says that one has had long
+    ``"released"``. ``"wait"``: it names one that is not waiting yet.
+    ``"unverified"``: it names one that is waiting but cannot be confirmed; as
+    with ``"wait"``, ask again. ``"expired"``: ``overdue`` says that one has had long
     enough; the grant is withdrawn. ``"mine"``: it names the holder, and is
     used up. ``"leaving"``: it names a holder that is ending, and is left
     unused. ``"none"``: there is no grant any more.
     """
-    with _standing((pid, session_id), log, if_queued=True) as (granted, state, verdict):
+    with _standing((pid, session_id), log, releasing=True) as (granted, state, verdict):
         if not granted:
             return "none"
         if names(granted, pid, session_id):
@@ -247,7 +259,7 @@ def let_go(
             return "mine"
         if verdict != "usable" or not state.get("queued"):
             if not overdue(granted):
-                return "wait"
+                return "unverified" if state.get("queued") else "wait"
             _remove()
             return "expired"
         release()

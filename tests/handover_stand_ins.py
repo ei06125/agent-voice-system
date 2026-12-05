@@ -75,6 +75,7 @@ def run_listener(wav: str, journal: str) -> None:
                 self.opened = False
                 note(journal, "close")
 
+    config.PS = os.environ.get("TEST_PS") or config.PS  # to break one listener's lookups
     stt.WhisperServer = Server
     stt.model_path = lambda cfg: Path(wav)  # any file that exists
     audio.FileSource = Source

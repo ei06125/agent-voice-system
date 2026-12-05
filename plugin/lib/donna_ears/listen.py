@@ -120,12 +120,14 @@ class Listener:
         self.session_id = os.environ.get("CLAUDE_CODE_SESSION_ID") or f"manual-{os.getpid()}"
         self.started_at = time.time()
         self.process_start = config.process_start(os.getpid())
+        self._start_retry_at = 0.0
         if not self.process_start:
             log.warning(
-                "cannot read this process's own start time (%s): a grant for it "
-                "is checked by pid only",
+                "cannot read this process's own start time (%s): until it can, no holder "
+                "will hand it the microphone",
                 config.PS,
             )
+        self._unconfirmed: float | None = None  # a grant it cannot confirm, by created_at
         self.batcher = Batcher(cfg)
         self.transcript = TranscriptLog(self.session_id)
         self.server: stt.WhisperServer | None = None
@@ -173,6 +175,7 @@ class Listener:
                 pid=os.getpid(),
                 protocol=grant.PROTOCOL,
                 process_start=self.process_start,
+                unconfirmed=self._unconfirmed,
                 claude_pid=self.owner_pid,
                 session_id=self.session_id,
                 started_at=self.started_at,
@@ -311,6 +314,46 @@ class Listener:
 
     # ------------------------------------------------------------- the queue
 
+    def _learn_start(self) -> None:
+        """A listener that could not read its own start time cannot be handed
+        the microphone: while it waits, it tries again."""
+        if self.process_start or time.monotonic() < self._start_retry_at:
+            return
+        self._start_retry_at = time.monotonic() + grant.LOOKUP_RETRY_S
+        self.process_start = config.process_start(os.getpid())
+        if self.process_start:
+            self.log.info("read this process's own start time")
+            if "status" in self._state:
+                self.write_state()
+
+    def _note_grant(self, verdict: str) -> bool:
+        """Record whether the grant that stands names a listener this one cannot
+        confirm; `ears resume` and `ears status` read it in the state. True when
+        that changed."""
+        created = grant.read().get("created_at") if verdict == "unverified" else None
+        if created == self._unconfirmed:
+            return False
+        self._unconfirmed = created
+        if created:
+            self.log.warning(
+                "grant: cannot confirm the listener `ears resume` named: "
+                "the microphone does not move to it"
+            )
+        return True
+
+    def _sit_out(self) -> None:
+        """Stay off the lock until looking again can tell more: waiters that went
+        on taking it would pass it between them. A grant that goes, or that now
+        names this listener, ends the wait."""
+        until = time.monotonic() + grant.LOOKUP_RETRY_S
+        while (
+            time.monotonic() < until
+            and grant.awaiting_another(os.getpid(), self.session_id)
+            and not self.stop.wait(0.1)
+            and not self._stopping()
+        ):
+            self._learn_start()
+
     def _wait_for_microphone(self) -> bool | None:
         """Wait until ``mic.lock`` is this listener's to use.
 
@@ -319,6 +362,7 @@ class Listener:
         """
         announced = deferred = False
         while not self._stopping():
+            self._learn_start()
             lock = MicLock()
             if not lock.try_acquire():
                 if not announced:
@@ -328,6 +372,7 @@ class Listener:
                 # listener may let go.
                 with self._state_lock:
                     self._state.pop("device", None)
+                self._unconfirmed = None  # about to block, no longer looking
                 self.write_state(
                     "standby", detail="another session holds the microphone", queued=True
                 )
@@ -337,7 +382,8 @@ class Listener:
             if verdict == "leaving":
                 lock.release()
                 return None
-            if verdict != "other":
+            self._note_grant(verdict)
+            if verdict not in ("other", "unverified"):
                 self._lock = lock
                 with self._state_lock:
                     self._state["queued"] = False
@@ -347,7 +393,10 @@ class Listener:
                 deferred = True
                 self.log.info("standby: the microphone is for another session")
             self.write_state("standby", detail="another session holds the microphone", queued=False)
-            self.stop.wait(YIELD_S)
+            if verdict == "unverified":
+                self._sit_out()
+            else:
+                self.stop.wait(YIELD_S)
         return None
 
     def _block_on(self, lock: MicLock) -> bool:
@@ -367,6 +416,7 @@ class Listener:
         while not acquired.wait(0.2):
             if self._stopping():
                 return False
+            self._learn_start()
         if failed:
             raise failed[0]
         if self._stopping():
@@ -405,12 +455,15 @@ class Listener:
                 overdue=overdue,
                 log=self.log,
             )
-            if verdict != "wait":
+            if verdict not in ("wait", "unverified"):
                 break
+            if self._note_grant(verdict):
+                self.write_state()
             if self.stop.wait(0.05) or self._stopping():
                 return None
         if verdict == "leaving":
             return None
+        self._note_grant(verdict)  # published by the next state written
         if verdict == "mine":
             return True
         if verdict == "expired":
@@ -599,6 +652,8 @@ class Listener:
                 # Looked at and used up in one step: a later pause or resume
                 # must not be undone.
                 verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
+                if self._note_grant(verdict):
+                    self.write_state()
                 if verdict == "other":
                     self.log.info("handover: `ears resume` ran in another session")
                     self._submit(segmenter.flush(time.time()))

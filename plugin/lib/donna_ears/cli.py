@@ -107,7 +107,13 @@ def _ago(seconds: float) -> str:
     return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
 
 
-def _describe(listener: dict) -> str:
+def _unconfirmed(granted: dict, listeners: list[dict]) -> bool:
+    """Whether a listener reports that it cannot confirm the one the grant names."""
+    created = granted.get("created_at")
+    return created is not None and any(item.get("unconfirmed") == created for item in listeners)
+
+
+def _describe(listener: dict, listeners: list[dict]) -> str:
     now = time.time()
     status = listener.get("status", "unknown")
     detail = listener.get("detail", "")
@@ -121,7 +127,13 @@ def _describe(listener: dict) -> str:
     if status == "standby":
         granted = grant.read()
         if grant.names(granted, listener.get("pid"), listener.get("session_id")):
-            head += " - first in line: resume requested"
+            if _unconfirmed(granted, listeners):
+                head += (
+                    " - resume requested, but the move cannot be confirmed yet "
+                    "(a `/bin/ps` lookup is failing)"
+                )
+            else:
+                head += " - first in line: resume requested"
     last_voice = float(listener.get("last_voice_at") or 0)
     lines = [
         head,
@@ -175,7 +187,7 @@ def cmd_status(args) -> int:
         return 0
     mine = _mine(listeners)
     if mine:
-        print(_describe(mine))
+        print(_describe(mine, listeners))
     else:
         print("ears: no listener is running for this session.")
         if not listeners:
@@ -187,7 +199,10 @@ def cmd_status(args) -> int:
     print("      " + _voiceprint_line())
     for other in listeners:
         if other is not mine:
-            print("other session -> " + _describe(other).replace("\n", "\n                 "))
+            print(
+                "other session -> "
+                + _describe(other, listeners).replace("\n", "\n                 ")
+            )
     return 0
 
 
@@ -272,6 +287,12 @@ def _after_resume(pid: int, session_id: str) -> str:
         if time.monotonic() >= deadline:
             break
         time.sleep(0.1)
+    if granted and _unconfirmed(granted, config.listeners()):
+        return (
+            "ears: resume requested, but the move cannot be confirmed yet: a `/bin/ps` lookup "
+            "is failing.\n      The microphone does not move until it works; `ears status` shows "
+            "it, and `ears pause` withdraws the request."
+        )
     if granted:
         return "ears: resume requested; this session is first in line. Check `ears status`."
     if status in ("starting", "error"):

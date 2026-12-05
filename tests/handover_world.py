@@ -49,6 +49,7 @@ class Session:
         self.name = name
         self.claude = world.spawn([sys.executable, "-c", "import time; time.sleep(900)"])
         self.process: subprocess.Popen | None = None
+        self.settings: dict[str, str] = {}  # this session's environment alone
 
     @property
     def env(self) -> dict:
@@ -56,6 +57,7 @@ class Session:
         env.update(CLAUDE_PID=str(self.claude.pid), CLAUDE_CODE_SESSION_ID=self.name)
         env.pop("CLAUDE_CODE_SESSION_ATTENDED", None)
         env.update(self.world.settings)
+        env.update(self.settings)
         return env
 
     def listen(self, wav: Path | None = None) -> Session:

@@ -326,7 +326,13 @@ def another_waiter() -> int:
     pid = os.getppid()
     config.write_json_atomic(
         config.state_path(pid),
-        {"pid": pid, "session_id": "other", "status": "standby", "protocol": grant.PROTOCOL},
+        {
+            "pid": pid,
+            "session_id": "other",
+            "status": "standby",
+            "protocol": grant.PROTOCOL,
+            "process_start": config.process_start(pid),
+        },
     )
     grant.write(pid, "other")
     return pid
@@ -548,6 +554,7 @@ def test_an_ex_holder_queues_at_once_when_resume_then_runs_in_its_session(monkey
             "session_id": "other",
             "status": "standby",
             "protocol": grant.PROTOCOL,
+            "process_start": config.process_start(other),
             "queued": True,
         },
     )
@@ -595,7 +602,13 @@ def a_target_that_never_queues(world: World) -> subprocess.Popen:
     target = world.spawn([sys.executable, "-c", "import time; time.sleep(900)"])
     config.write_json_atomic(
         config.state_path(target.pid),
-        {"pid": target.pid, "session_id": "target", "status": "standby", "protocol": 2},
+        {
+            "pid": target.pid,
+            "session_id": "target",
+            "status": "standby",
+            "protocol": 2,
+            "process_start": config.process_start(target.pid),
+        },
     )
     return target
 
@@ -645,6 +658,7 @@ def a_waiter_that_is(queued: bool) -> int:
             "session_id": "other",
             "status": "standby",
             "protocol": grant.PROTOCOL,
+            "process_start": config.process_start(pid),
             "queued": queued,
         },
     )
@@ -1232,27 +1246,6 @@ def test_a_holder_does_not_start_to_hand_over_to_a_process_that_cannot_be_checke
         thread.join(3.0)
 
 
-@pytest.mark.parametrize("body", BROKEN_PS.values(), ids=BROKEN_PS)
-def test_a_waiter_does_not_yield_to_a_process_that_cannot_be_checked(
-    world, monkeypatch, tmp_path, body
-):
-    listener = make_listener(monkeypatch)
-    stand_in_ps(monkeypatch, tmp_path, body)
-    a_stale_queued_target(world)
-    result: list = []
-    waiting = threading.Thread(
-        target=lambda: result.append(listener._wait_for_microphone()), daemon=True
-    )
-    waiting.start()
-    try:
-        waiting.join(8.0)
-        assert result == [False]
-    finally:
-        listener.stop.set()
-        waiting.join(8.0)
-        listener._lock.release()
-
-
 def test_a_failed_lookup_is_logged_once_and_tried_again(monkeypatch, tmp_path):
     listener = make_listener(monkeypatch)
     pid = another_waiter()
@@ -1327,21 +1320,13 @@ def watched_lookups(monkeypatch, during=None) -> list[bool]:
     return free
 
 
-def a_checkable_waiter(queued: bool = True) -> int:
-    pid = a_waiter_that_is(queued=queued)
-    config.write_json_atomic(
-        config.state_path(pid),
-        {**config.read_json(config.state_path(pid)), "process_start": config.process_start(pid)},
-    )
-    return pid
-
-
 def test_the_lock_is_never_held_across_a_lookup(monkeypatch):
     listener = make_listener(monkeypatch)
     monkeypatch.setattr(listen, "HANDOVER_SETTLE_S", 0.2)
     assert listener._lock.try_acquire()
     try:
-        a_checkable_waiter()
+        a_waiter_that_is(queued=True)
+        monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 0.0)  # look every time
         free = watched_lookups(monkeypatch)
         assert grant.live() is not None
         assert free == [True]
@@ -1355,7 +1340,7 @@ def test_the_lock_is_never_held_across_a_lookup(monkeypatch):
 
 def test_a_pause_during_a_lookup_is_seen_afterwards(monkeypatch):
     make_listener(monkeypatch)
-    a_checkable_waiter()
+    a_waiter_that_is(queued=True)
     pausing = threading.Thread(target=grant.pause, daemon=True)
 
     def pause() -> None:
@@ -1372,7 +1357,7 @@ def test_the_handover_loops_look_the_target_up_only_to_let_go(monkeypatch):
     listener = make_listener(monkeypatch)
     monkeypatch.setattr(listen, "HANDOVER_SETTLE_S", 0.5)
     assert listener._lock.try_acquire()
-    a_checkable_waiter(queued=False)
+    a_waiter_that_is(queued=False)
     ready = {**config.read_json(config.state_path(os.getppid())), "queued": True}
     free = watched_lookups(monkeypatch)
     leaving, result = letting_go(listener)
@@ -1455,3 +1440,260 @@ def test_the_microphone_is_not_opened_once_a_signal_has_been_seen(monkeypatch):
     thread.start()
     thread.join(3.0)
     assert not thread.is_alive() and source.opens == 0
+
+
+# ------------------------------------- nobody new opens it on a failed lookup
+
+
+class Breakable:
+    """A ``ps`` for listener processes, which a test can break and mend."""
+
+    def __init__(self, tmp_path: Path, body: str = "exit 1") -> None:
+        self.flag = tmp_path / "ps-is-broken"
+        self.asked = tmp_path / "ps-asked"
+        self.path = tmp_path / "breakable-ps"
+        self.path.write_text(
+            f"#!/bin/sh\nif [ -e '{self.flag}' ]; then echo $PPID >> '{self.asked}'; "
+            f'{body}; fi\nexec /bin/ps "$@"\n'
+        )
+        self.path.chmod(0o755)
+
+    def session(self, world: World, name: str):
+        session = world.session(name)
+        session.settings["TEST_PS"] = str(self.path)
+        return session
+
+    def lookups(self, session) -> int:
+        try:
+            lines = self.asked.read_text().split()
+        except OSError:
+            return 0
+        return lines.count(str(session.process.pid))
+
+
+@pytest.mark.parametrize("body", BROKEN_PS.values(), ids=BROKEN_PS)
+def test_a_waiter_that_cannot_check_the_target_never_opens_the_microphone(world, tmp_path, body):
+    ps = Breakable(tmp_path, body)
+    a = world.session("session-a").listen()
+    a.wait("listening")
+    c = ps.session(world, "session-c").listen()
+    c.queued()
+    target = a_target_that_never_queues(world)
+    state = config.read_json(config.state_path(target.pid))
+    config.write_json_atomic(config.state_path(target.pid), {**state, "queued": True})
+    ps.flag.touch()
+    began = time.monotonic()
+    grant.write(target.pid, "target")  # the holder can check it, and lets go
+    a.wait("standby", 10)
+    time.sleep(5.0)
+    assert c.events() == [] and c.status == "standby"
+    assert a.events() == ["server-start", "open", "close", "server-stop"]
+    assert 1 <= ps.lookups(c) <= (time.monotonic() - began) / 2.0 + 1
+
+
+def waiters_with_a_stale_grant_they_cannot_check(world: World, ps: Breakable):
+    """Two waiting listeners, no holder, and a grant left by a dead one."""
+    held = listen.MicLock()
+    assert held.try_acquire()
+    b = ps.session(world, "session-b").listen()
+    c = ps.session(world, "session-c").listen()
+    b.queued()
+    c.queued()
+    ps.flag.touch()
+    a_stale_queued_target(world)
+    held.release()
+    return b, c
+
+
+def test_nobody_serves_while_a_stale_grant_cannot_be_checked(world, tmp_path):
+    ps = Breakable(tmp_path)
+    began = time.monotonic()
+    b, c = waiters_with_a_stale_grant_they_cannot_check(world, ps)
+    time.sleep(5.0)
+    assert b.events() == [] and c.events() == []
+    for waiter in (b, c):
+        assert ps.lookups(waiter) <= (time.monotonic() - began) / 2.0 + 1
+    assert b.ears("pause").returncode == 0
+    serving = wait_for(
+        lambda: [w for w in (b, c) if w.status == "paused"], 10, "one waiter to serve, paused"
+    )
+    time.sleep(0.5)
+    assert len(serving) == 1 and serving[0].events() == ["server-start"]
+    assert grant.read() == {}
+    assert [w.events() for w in (b, c) if w is not serving[0]] == [[]]
+
+
+def test_a_stale_grant_is_dropped_once_lookups_work_again(world, tmp_path):
+    ps = Breakable(tmp_path)
+    b, c = waiters_with_a_stale_grant_they_cannot_check(world, ps)
+    time.sleep(1.0)
+    assert b.events() == [] and c.events() == []
+    ps.flag.unlink()
+    wait_for(lambda: "listening" in (b.status, c.status), 10, "one waiter to serve")
+    assert grant.read() == {}
+    assert world.most_devices_open_at_once() == 1
+
+
+def waiting_on(listener) -> tuple[threading.Thread, list]:
+    result: list = []
+    thread = threading.Thread(
+        target=lambda: result.append(listener._wait_for_microphone()), daemon=True
+    )
+    thread.start()
+    return thread, result
+
+
+def counted_takes(monkeypatch) -> list[str]:
+    real = grant.take
+    verdicts: list[str] = []
+
+    def take(*args, **kwargs):
+        verdicts.append(real(*args, **kwargs))
+        return verdicts[-1]
+
+    monkeypatch.setattr(grant, "take", take)
+    return verdicts
+
+
+@pytest.mark.parametrize("body", BROKEN_PS.values(), ids=BROKEN_PS)
+def test_a_waiter_takes_the_lock_rarely_while_it_cannot_check(world, monkeypatch, tmp_path, body):
+    listener = make_listener(monkeypatch)
+    a_stale_queued_target(world)
+    stand_in_ps(monkeypatch, tmp_path, body)
+    verdicts = counted_takes(monkeypatch)
+    waiting, result = waiting_on(listener)
+    try:
+        time.sleep(1.8)
+        assert waiting.is_alive() and result == [], "it must not serve"
+        assert len(verdicts) == 1 and lock_is_free()
+    finally:
+        listener.stop.set()
+        waiting.join(8.0)
+
+
+def test_a_waiter_sitting_out_takes_a_grant_that_now_names_it(world, monkeypatch, tmp_path):
+    listener = make_listener(monkeypatch)
+    listener.write_state("standby")
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 30.0)
+    a_stale_queued_target(world)
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    waiting, result = waiting_on(listener)
+    try:
+        time.sleep(0.6)
+        grant.write(os.getpid(), "unit-session")  # `ears resume` here
+        waiting.join(3.0)
+        assert result == [True]
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
+        listener._lock.release()
+
+
+def test_a_waiter_looks_up_a_live_target_once_in_a_while(monkeypatch):
+    listener = make_listener(monkeypatch)
+    a_waiter_that_is(queued=False)
+    free = watched_lookups(monkeypatch)
+    waiting, _result = waiting_on(listener)
+    try:
+        time.sleep(1.5)
+        assert len(free) == 1 and waiting.is_alive()
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
+
+
+def test_the_microphone_is_never_let_go_on_an_earlier_lookup(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_TARGET_S", 0.3)
+    assert listener._lock.try_acquire()
+    try:
+        a_waiter_that_is(queued=True)
+        assert grant.take(os.getpid(), "unit-session", leaving=lambda: False) == "other"
+        monkeypatch.setattr(config, "process_start", lambda pid: "")
+        assert listener._let_go() is False
+        assert not lock_is_free()
+    finally:
+        listener._lock.release()
+
+
+# ------------------------------------------------ what `ears resume` can say
+
+
+def test_resume_says_the_move_cannot_be_confirmed_and_status_shows_it(world, tmp_path):
+    ps = Breakable(tmp_path)
+    a = ps.session(world, "session-a").listen()
+    a.wait("listening")
+    b = world.session("session-b").listen()
+    b.queued()
+    ps.flag.touch()
+    out = b.ears("resume")
+    assert out.returncode == 0, out.stderr
+    assert "cannot be confirmed yet" in out.stdout and "`ears status`" in out.stdout
+    assert "first in line" not in out.stdout
+    assert a.status == "listening" and b.events() == []
+    for who in (a, b):
+        assert "cannot be confirmed yet" in who.ears("status").stdout
+    ps.flag.unlink()
+    b.wait("listening", 10)
+    assert "cannot be confirmed" not in b.ears("status").stdout
+
+
+def test_a_holder_in_mid_handover_publishes_that_it_cannot_check(monkeypatch):
+    listener = make_listener(monkeypatch)
+    listener.write_state("standby")
+    assert listener._lock.try_acquire()
+    a_waiter_that_is(queued=True)
+    monkeypatch.setattr(config, "process_start", lambda pid: "")
+    leaving, _result = letting_go(listener)
+    try:
+        wait_for(
+            lambda: (
+                config.read_json(config.state_path(os.getpid())).get("unconfirmed")
+                == grant.read()["created_at"]
+            ),
+            3,
+            "the holder to say so",
+        )
+    finally:
+        listener.stop.set()
+        leaving.join(3.0)
+        listener._lock.release()
+
+
+# ------------------------------------------- a start time that was never read
+
+
+@pytest.mark.parametrize("recorded", [{"process_start": ""}, {}], ids=["empty", "absent"])
+def test_a_state_without_a_start_time_is_not_taken_at_its_word(world, monkeypatch, recorded):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_TARGET_S", 0.3)
+    assert listener._lock.try_acquire()
+    stranger = a_stale_queued_target(world)
+    state = config.read_json(config.state_path(stranger))
+    del state["process_start"]
+    config.write_json_atomic(config.state_path(stranger), {**state, **recorded})
+    try:
+        assert listener._let_go() is False and not lock_is_free()
+        grant.write(stranger, "target")
+        assert grant.take(os.getpid(), "unit-session", leaving=lambda: False) == "unverified"
+    finally:
+        listener._lock.release()
+
+
+def test_a_listener_reads_its_own_start_again_while_it_waits(monkeypatch, tmp_path):
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 0.2)
+    held = listen.MicLock()
+    assert held.try_acquire()
+    waiting, _result = waiting_on(listener)
+    state = config.state_path(os.getpid())
+    try:
+        wait_for(lambda: config.read_json(state).get("queued"), 5, "it to queue")
+        assert config.read_json(state)["process_start"] == ""
+        stand_in_ps(monkeypatch, tmp_path, 'exec /bin/ps "$@"')
+        wait_for(lambda: config.read_json(state).get("process_start"), 5, "it to read its start")
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
+        held.release()
