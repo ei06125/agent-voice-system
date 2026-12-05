@@ -26,8 +26,9 @@ PROTOCOL_FILE = Path(__file__).with_name("protocol.md")
 
 STANDBY_NOTE = (
     "\nRight now another Claude Code session holds the microphone, so this session hears "
-    "nothing. `ears resume` in this session takes the microphone; otherwise it takes over "
-    "automatically if that session ends. `ears status` shows who has it.\n"
+    "nothing. `ears resume` in this session takes the microphone away from that session. "
+    "Run it only when the user asks. Otherwise this session takes over if that one ends. "
+    "`ears status` shows who has it.\n"
 )
 
 PAUSED_NOTE = (
@@ -198,9 +199,9 @@ def _wait_for(status: str, timeout: float = 2.0, pid: int = 0) -> bool:
 
 
 def cmd_pause(args) -> int:  # noqa: ARG001
-    listeners = config.listeners()
-    # With no holder for a moment, a resume may still be waiting to be taken.
-    if not _active(listeners) and not (listeners and grant.live()):
+    # Not only while one holds the microphone: between holders, or in the middle
+    # of a handover, a listener may be about to open it.
+    if all(item.get("detail") == grant.UNATTENDED for item in config.listeners()):
         print("ears: no active listener to pause.")
         return 1
     grant.pause()
@@ -240,6 +241,36 @@ def _old_holder_message(holder: dict) -> str:
     )
 
 
+def _after_resume(pid: int, session_id: str) -> str:
+    """Wait for the microphone to reach listener ``pid``, and say what happened.
+    A later `ears resume` or `ears pause` may have taken this one's place."""
+    superseded = (
+        "ears: another session ran `ears resume` after this one, so the microphone goes "
+        "there.\n      Run it here again to take it."
+    )
+    deadline = time.monotonic() + HANDOVER_WAIT_S
+    while True:
+        status = config.read_json(config.state_path(pid)).get("status")
+        if status == "listening":
+            return "ears: listening - this session has the microphone."
+        if status is None:
+            return "ears: this session's listener stopped; check `ears status`."
+        # The grant before the switch: taking a grant unpauses, then removes it.
+        granted = grant.read()
+        if granted and not grant.names(granted, pid, session_id):
+            return superseded
+        if not granted and config.read_control()["paused"]:
+            return "ears: `ears pause` ran after this resume; the microphone stays closed."
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    if granted:
+        return "ears: resume requested; this session is first in line. Check `ears status`."
+    if status in ("starting", "error"):
+        return "ears: this session has the microphone; not listening yet, check `ears status`."
+    return superseded  # used up, and not by this listener
+
+
 def cmd_resume(args) -> int:  # noqa: ARG001
     """The microphone goes to the session this runs in."""
     listeners = config.listeners()
@@ -275,10 +306,8 @@ def cmd_resume(args) -> int:  # noqa: ARG001
     holder = _active([item for item in listeners if item is not mine])
     if holder and not grant.understands(holder):
         print(_old_holder_message(holder))
-    elif _wait_for("listening", timeout=HANDOVER_WAIT_S, pid=mine["pid"]):
-        print("ears: listening - this session has the microphone.")
     else:
-        print("ears: resume requested; this session is first in line. Check `ears status`.")
+        print(_after_resume(mine["pid"], mine["session_id"]))
     return 0
 
 

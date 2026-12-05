@@ -25,7 +25,7 @@ from donna_ears import cli, config, events, grant, listen
 from donna_ears.batcher import Utterance
 from donna_ears.segmenter import Segment
 from handover_stand_ins import HEARD
-from handover_world import World, wait_for
+from handover_world import EARS, World, wait_for
 
 
 @pytest.fixture
@@ -557,7 +557,7 @@ def test_an_ex_holder_queues_at_once_when_resume_then_runs_in_its_session(monkey
         listener.write_state("standby")
         grant.write(os.getpid(), "unit-session")
         leaving.join(3.0)
-        assert result == [False]
+        assert result == [None]
     finally:
         listener.stop.set()
         leaving.join(3.0)
@@ -582,3 +582,218 @@ def test_a_stop_during_a_handover_does_not_serve_again(monkeypatch):
     monkeypatch.setattr(listener, "_let_go", lambda: True)
     assert listener.run() == 0
     assert served == [False]
+
+
+# --------------------------------------------------- a handover called off
+# The holder has closed its device and the listener it should let go to is not
+# waiting yet: here a process that never will.
+
+
+def a_target_that_never_queues(world: World) -> subprocess.Popen:
+    target = world.spawn([sys.executable, "-c", "import time; time.sleep(900)"])
+    config.write_json_atomic(
+        config.state_path(target.pid),
+        {"pid": target.pid, "session_id": "target", "status": "standby", "protocol": 2},
+    )
+    return target
+
+
+def a_holder_in_mid_handover(world: World):
+    a = world.session("session-a").listen()
+    a.wait("listening")
+    c = world.session("session-c").listen()
+    c.queued()
+    pollers = world.pollers(3)
+    target = a_target_that_never_queues(world)
+    grant.write(target.pid, "target")
+    wait_for(lambda: a.events("server-stop"), 10, "the holder to have closed everything")
+    return a, c, pollers, target
+
+
+def test_a_target_that_dies_during_the_handover_leaves_the_microphone_where_it_was(world):
+    a, c, pollers, target = a_holder_in_mid_handover(world)
+    target.kill()
+    target.wait()
+    wait_for(lambda: a.status == "listening", 10, "the holder to listen again")
+    assert not lock_is_free()
+    assert c.status == "standby" and c.events() == []
+    assert won_by_pollers(world, pollers) == []
+    assert grant.read() == {}
+    assert "called off" in config.log_path().read_text()
+
+
+def test_a_pause_during_the_handover_leaves_the_holder_paused(world):
+    a, c, pollers, _target = a_holder_in_mid_handover(world)
+    assert c.ears("pause").returncode == 0
+    wait_for(lambda: a.status == "paused", 10, "the holder to be paused")
+    time.sleep(1.0)
+    assert a.status == "paused" and not lock_is_free()
+    assert a.events("open") == ["open"], "nothing reopened"
+    assert c.status == "standby" and c.events() == []
+    assert won_by_pollers(world, pollers) == []
+    assert config.read_control()["paused"] is True
+
+
+def a_waiter_that_is(queued: bool) -> int:
+    pid = another_waiter()
+    config.write_json_atomic(
+        config.state_path(pid),
+        {
+            "pid": pid,
+            "session_id": "other",
+            "status": "standby",
+            "protocol": grant.PROTOCOL,
+            "queued": queued,
+        },
+    )
+    return pid
+
+
+def letting_go(listener) -> tuple[threading.Thread, list]:
+    result: list = []
+    thread = threading.Thread(target=lambda: result.append(listener._let_go()), daemon=True)
+    thread.start()
+    return thread, result
+
+
+def test_the_lock_is_not_let_go_before_the_target_is_waiting_for_it(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_SETTLE_S", 0.1)
+    assert listener._lock.try_acquire()
+    a_waiter_that_is(queued=False)
+    leaving, result = letting_go(listener)
+    try:
+        time.sleep(0.8)
+        assert leaving.is_alive() and not lock_is_free()
+        a_waiter_that_is(queued=True)
+        leaving.join(3.0)
+        assert result == [None] and lock_is_free()
+    finally:
+        listener.stop.set()
+        leaving.join(3.0)
+        listener._lock.release()
+
+
+def test_a_grant_withdrawn_just_before_the_release_keeps_the_lock(monkeypatch):
+    listener = make_listener(monkeypatch)
+    assert listener._lock.try_acquire()
+    try:
+        a_waiter_that_is(queued=True)
+        grant.cancel()
+        assert listener._let_go() is False
+        assert not lock_is_free()
+    finally:
+        listener._lock.release()
+
+
+def test_a_stop_while_waiting_for_the_target_ends_the_wait(monkeypatch):
+    listener = make_listener(monkeypatch)
+    assert listener._lock.try_acquire()
+    a_waiter_that_is(queued=False)
+    leaving, result = letting_go(listener)
+    try:
+        listener.stop.set()
+        leaving.join(3.0)
+        assert result == [None]
+    finally:
+        listener._lock.release()
+
+
+def test_pause_works_while_no_listener_is_the_holder_for_a_moment(capsys, in_session):
+    """A holder in mid-handover, its grant already gone: `ears pause` must
+    still mute what it is about to go back to."""
+    listener_state(os.getpid(), detail="handing the microphone over")
+    assert cli.main(["pause"]) == 0
+    assert config.read_control()["paused"] is True
+
+
+def test_pause_is_still_refused_where_nothing_could_listen(capsys, in_session):
+    listener_state(os.getpid(), detail="unattended session")
+    assert cli.main(["pause"]) == 1
+    assert config.read_control()["paused"] is False
+
+
+# --------------------------------------------------------- a later command
+
+
+def test_the_earlier_of_two_resumes_is_told_the_later_one_got_it(world):
+    a = world.session("session-a").listen()
+    a.wait("listening")
+    b = world.session("session-b").listen()
+    b.queued()
+    c = world.session("session-c").listen()
+    c.queued()
+    a.process.send_signal(signal.SIGSTOP)  # hold the handover until both have asked
+    try:
+        first = world.spawn(
+            [sys.executable, EARS, "resume"], env=b.env, stdout=subprocess.PIPE, text=True
+        )
+        wait_for(lambda: grant.read().get("session_id") == "session-b", 10, "the first resume")
+        second = world.spawn(
+            [sys.executable, EARS, "resume"], env=c.env, stdout=subprocess.PIPE, text=True
+        )
+        wait_for(lambda: grant.read().get("session_id") == "session-c", 10, "the second resume")
+    finally:
+        a.process.send_signal(signal.SIGCONT)
+    said_first, said_second = first.communicate(timeout=20)[0], second.communicate(timeout=20)[0]
+    assert "this session has the microphone" in said_second
+    assert "after this one" in said_first and "first in line" not in said_first
+
+
+def resume_overtaken(monkeypatch, capsys, then) -> str:
+    """`ears resume` here, and ``then`` happens while it waits for the outcome."""
+    monkeypatch.setattr(cli, "HANDOVER_WAIT_S", 0.6)
+    listener_state(os.getpid())
+
+    def overtake():
+        wait_for(lambda: grant.read().get("pid") == os.getpid(), 5, "the grant")
+        then()
+
+    later = threading.Thread(target=overtake, daemon=True)
+    later.start()
+    assert cli.main(["resume"]) == 0
+    later.join(3.0)
+    return capsys.readouterr().out
+
+
+def test_a_resume_taken_over_and_already_used_is_not_first_in_line(capsys, monkeypatch, in_session):
+    out = resume_overtaken(monkeypatch, capsys, grant.cancel)  # as once the other took it
+    assert "after this one" in out and "first in line" not in out
+
+
+def test_a_resume_that_a_pause_withdrew_says_so(capsys, monkeypatch, in_session):
+    out = resume_overtaken(monkeypatch, capsys, grant.pause)
+    assert "`ears pause` ran after" in out and "first in line" not in out
+
+
+# ------------------------------------------------------------ what the model is told
+
+
+def test_the_model_is_told_never_to_take_the_microphone_unasked(capsys, monkeypatch, in_session):
+    listener_state(os.getpid(), claude_pid=999999, session_id="theirs", status="listening")
+    told = context(capsys, monkeypatch)["hookSpecificOutput"]["additionalContext"]
+    standby = cli.STANDBY_NOTE
+    assert standby in told
+    assert "Run it only when the user asks" in standby
+    protocol = cli.protocol()
+    assert "`ears resume` gives the microphone to this session" in protocol
+    assert "never run it unasked" in protocol
+
+
+def test_a_resume_whose_listener_stops_says_so(capsys, monkeypatch, in_session):
+    def stop():
+        grant.cancel()
+        config.state_path(os.getpid()).unlink()
+
+    config.write_control(paused=True)
+    out = resume_overtaken(monkeypatch, capsys, stop)
+    assert "listener stopped" in out and "pause" not in out
+
+
+def test_a_resume_that_arrived_but_is_not_listening_yet_says_so(capsys, monkeypatch, in_session):
+    def take_it():
+        listener_state(os.getpid(), status="starting")
+        assert grant.take(os.getpid(), "mine") == "mine"
+
+    out = resume_overtaken(monkeypatch, capsys, take_it)
+    assert "has the microphone" in out and "not listening yet" in out

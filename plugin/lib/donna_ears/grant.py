@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
+from collections.abc import Callable
 
 from . import config
 from .lock import FileLock
@@ -120,6 +121,30 @@ def take(pid: int, session_id: str, log: logging.Logger | None = None) -> str:
         config.write_control(paused=False)
         _remove()
         return "mine"
+
+
+def let_go(
+    pid: int, session_id: str, release: Callable[[], None], log: logging.Logger | None = None
+) -> str:
+    """For the holder, its device closed: call ``release`` on ``mic.lock`` only
+    if, at this very moment, the grant names another listener that is waiting
+    for it. Anything else would give the microphone to whoever came first.
+
+    ``"released"``. ``"wait"``: it names one that is not waiting yet. ``"mine"``:
+    it names the holder, and is used up. ``"none"``: there is no grant any more.
+    """
+    with _locked():
+        granted = _current(log)
+        if granted is None:
+            return "none"
+        if names(granted, pid, session_id):
+            config.write_control(paused=False)
+            _remove()
+            return "mine"
+        if not config.read_json(config.state_path(granted["pid"])).get("queued"):
+            return "wait"
+        release()
+        return "released"
 
 
 def pause() -> None:

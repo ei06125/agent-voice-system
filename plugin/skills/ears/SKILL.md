@@ -43,7 +43,8 @@ Things to keep straight:
 - `ears doctor --mic-test` records three seconds to measure the input level.
   Only run it when the user asks for a microphone test.
 - Nothing is heard and `ears status` says `waiting`: another Claude Code session
-  holds the microphone. `ears resume` in this session takes it over; otherwise
+  holds the microphone. `ears resume` in this session takes it away from that one,
+  so run it only when the user asks; otherwise
   this one takes over when that session ends. If `ears resume` reports that the
   holder runs an older donna, pass on which session to restart or stop.
 - Settings live in `~/.donna/config.json` under an `"ears"` key (`device`,

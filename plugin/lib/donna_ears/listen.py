@@ -47,9 +47,7 @@ STOP_DEADLINE_S = 5.0
 
 # Handing the microphone to another session (`ears resume` there).
 HANDOVER_DRAIN_S = 4.0  # at most this long for the transcription still in flight
-# Before letting go of the lock, and again after: how long for the listener it
-# goes to to be waiting for it, and then to have it.
-HANDOVER_SETTLE_S = 2.0
+HANDOVER_SETTLE_S = 2.0  # after letting go of the lock: how long for it to be taken
 YIELD_S = 0.1  # a waiter that got a lock meant for another stays away this long
 
 # Speaking and listening at once. While a reply is played through loudspeakers
@@ -278,7 +276,7 @@ class Listener:
                 code = self._serve(granted)
                 if code is not None:
                     return code
-                granted = True if self._let_go() else None
+                granted = self._let_go()
         except Exception:  # noqa: BLE001
             self.log.exception("listener crashed")
             return 1
@@ -362,31 +360,28 @@ class Listener:
             return False
         return True
 
-    def _let_go(self) -> bool:
-        """Release the microphone lock to the listener `ears resume` named.
+    def _let_go(self) -> bool | None:
+        """Release the microphone lock to the listener `ears resume` named,
+        once it is waiting for it. The device is already closed.
 
-        True when the microphone is this listener's again before it let go
-        (`ears resume` ran here meanwhile): it keeps the lock.
+        None when released (or asked to stop meanwhile). Otherwise the lock is
+        kept and this listener serves again: True when `ears resume` has since
+        run here, False when the grant has gone (its listener died, or `ears
+        pause` withdrew it) and ``control.json`` says whether to listen.
         """
-
-        def wait_while(predicate) -> None:
-            deadline = time.monotonic() + HANDOVER_SETTLE_S
-            while time.monotonic() < deadline and predicate() and not self.stop.wait(0.02):
-                pass
-
-        def not_yet_queued() -> bool:
-            granted = grant.live(self.log)
-            if granted is None or grant.names(granted, os.getpid(), self.session_id):
-                return False
-            return not config.read_json(config.state_path(granted["pid"])).get("queued")
-
-        # Someone who only tries every 2 s must find the next one already blocked.
-        wait_while(not_yet_queued)
-        if grant.take(os.getpid(), self.session_id, self.log) == "mine":
+        while True:
+            verdict = grant.let_go(os.getpid(), self.session_id, self._lock.release, self.log)
+            if verdict != "wait":
+                break
+            if self.stop.wait(0.05) or self._stopping():
+                return None
+        if verdict == "mine":
             return True
-        self.write_state("standby", detail="another session holds the microphone", queued=False)
-        self._lock.release()
+        if verdict == "none":
+            self.log.info("handover: called off, the microphone stays here")
+            return False
         self.log.info("handover: released the microphone")
+        self.write_state("standby", detail="another session holds the microphone", queued=False)
 
         def not_yet_taken() -> bool:
             granted = grant.live(self.log)
@@ -394,8 +389,10 @@ class Listener:
 
         # Do not queue up again before it has been taken, unless it is already
         # on its way back here.
-        wait_while(not_yet_taken)
-        return False
+        deadline = time.monotonic() + HANDOVER_SETTLE_S
+        while time.monotonic() < deadline and not_yet_taken() and not self.stop.wait(0.02):
+            pass
+        return None
 
     def _fatal(self, message: str) -> int:
         if self._stopping():
