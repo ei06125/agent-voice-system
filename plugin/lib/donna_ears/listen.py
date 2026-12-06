@@ -636,6 +636,7 @@ class Listener:
         )
         paused = False
         opened = False
+        unconfirmed = kept = False  # a grant for another listener that cannot be confirmed
         failures = 0
         retry_at = 0.0
         ended = False
@@ -663,6 +664,7 @@ class Listener:
                 # Looked at and used up in one step: a later pause or resume
                 # must not be undone.
                 verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
+                unconfirmed = verdict == "unverified"
                 if self._note_grant(verdict):
                     self.write_state()
                 if verdict == "other":
@@ -699,6 +701,8 @@ class Listener:
                 self._submit(segmenter.flush(time.time()))
                 source.close()
                 opened = False
+                next_control = 0.0  # look at the grant again before opening
+                continue
 
             if not opened:
                 if now < retry_at:
@@ -709,6 +713,20 @@ class Listener:
                     continue
                 if self._stopping():
                     break  # seen since the loop last looked: do not open for it
+                if unconfirmed:
+                    # Nothing new opens while the microphone may be for someone
+                    # else; a stream that is running goes on. This one is not:
+                    # the lock stays here, the device closed.
+                    if not kept:
+                        kept = True
+                        self.log.info("capture: the grant cannot be confirmed: not opening")
+                        self.write_state("standby", detail=grant.KEEPING, queued=False)
+                    self._tick(False, now - last_voice)
+                    self.stop.wait(0.2)
+                    continue
+                if kept:
+                    kept = False
+                    self.write_state("starting")
                 try:
                     source.open()
                 except audio.SourceError as exc:
@@ -741,6 +759,7 @@ class Listener:
                     self.log.warning("no audio for 3 s: reopening %s", source.name)
                     source.close()
                     opened = False
+                    next_control = 0.0  # look at the grant again before opening
                 self._tick(segmenter.in_speech, now - last_voice)
                 continue
             last_frame = now

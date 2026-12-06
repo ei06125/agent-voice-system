@@ -293,7 +293,8 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   within 10 seconds.
 - Before the microphone moves, `/bin/ps` has to confirm that the process the
   request names is still the listener that asked. While it cannot, no other
-  session on this version opens the microphone: the holder keeps it, and
+  session on this version opens the microphone: the holder keeps it as it is
+  (a stream that is running goes on; one that is closed is not opened), and
   waiting sessions do not take it over. If no session holds it, one of those
   waiting keeps it closed, so that one still running 1.1.0, which knows nothing
   of the request, cannot take it either; `ears stop` in that session lets go.

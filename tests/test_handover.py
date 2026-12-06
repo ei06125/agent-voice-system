@@ -21,6 +21,7 @@ import time
 import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from donna_ears import cli, config, events, grant, listen, stt, voice
@@ -1240,25 +1241,6 @@ def test_the_lock_is_never_let_go_to_a_process_that_cannot_be_checked(
         listener._lock.release()
 
 
-def test_a_holder_does_not_start_to_hand_over_to_a_process_that_cannot_be_checked(
-    world, monkeypatch, tmp_path
-):
-    listener = make_listener(monkeypatch)
-    listener.vad = types.SimpleNamespace(reset_states=lambda: None)
-    stand_in_ps(monkeypatch, tmp_path, "exit 1")
-    a_stale_queued_target(world)
-    source = QuietSource()
-    thread = threading.Thread(target=listener._capture, args=(source,), daemon=True)
-    thread.start()
-    try:
-        time.sleep(1.0)
-        assert thread.is_alive() and not listener._handing_over
-        assert source.opens == 1
-    finally:
-        listener.stop.set()
-        thread.join(3.0)
-
-
 def test_a_failed_lookup_is_logged_once_and_tried_again(monkeypatch, tmp_path):
     listener = make_listener(monkeypatch)
     pid = another_waiter()
@@ -2025,12 +2007,13 @@ def test_a_holder_never_lets_go_on_a_vouch(monkeypatch, tmp_path):
 def test_a_serving_holder_does_not_start_to_hand_over_on_a_vouch(monkeypatch, tmp_path):
     listener = make_listener(monkeypatch)
     listener.vad = types.SimpleNamespace(reset_states=lambda: None)
-    a_vouched_grant()
-    stand_in_ps(monkeypatch, tmp_path, "exit 1")
     source = QuietSource()
     thread = threading.Thread(target=listener._capture, args=(source,), daemon=True)
     thread.start()
     try:
+        wait_for(lambda: source.opens == 1, 5, "it to listen")
+        a_vouched_grant()
+        stand_in_ps(monkeypatch, tmp_path, "exit 1")
         time.sleep(1.0)
         assert thread.is_alive() and not listener._handing_over
         assert source.opens == 1
@@ -2116,3 +2099,201 @@ def test_a_vouch_that_does_not_stand_is_looked_up_as_before(monkeypatch, tmp_pat
     finally:
         listener.stop.set()
         waiting.join(3.0)
+
+
+# --------------------------------- nothing new opens while a grant cannot be confirmed
+
+
+class SteadySource:
+    """A source that delivers silence, counting how often it is opened and closed."""
+
+    name = "stand-in"
+    follows_default = False
+    is_microphone = False
+
+    def __init__(self) -> None:
+        self.opens = 0
+        self.closes = 0
+
+    def open(self) -> None:
+        self.opens += 1
+
+    def close(self) -> None:
+        self.closes += 1
+
+    def read(self, timeout):
+        time.sleep(0.02)
+        return np.zeros(512, dtype=np.float32)
+
+
+class SilentVad:
+    def reset_states(self) -> None:
+        pass
+
+    def __call__(self, frame, rate):
+        return np.zeros(1, dtype=np.float32)
+
+
+def capturing(listener, source) -> threading.Thread:
+    listener.vad = SilentVad()
+    thread = threading.Thread(target=listener._capture, args=(source,), daemon=True)
+    thread.start()
+    return thread
+
+
+def a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path, body="exit 1", live=False):
+    """A grant for another listener, and a ``ps`` that fails. ``live``: the
+    listener it names is alive and waiting, so that mending ``ps`` confirms it."""
+    pid = a_waiter_that_is(queued=True) if live else a_stale_queued_target(world)
+    stand_in_ps(monkeypatch, tmp_path, body)
+    return pid
+
+
+def mend_ps(monkeypatch, tmp_path) -> None:
+    stand_in_ps(monkeypatch, tmp_path, 'exec /bin/ps "$@"')
+
+
+def detail() -> str:
+    return config.read_json(config.state_path(os.getpid())).get("detail", "")
+
+
+def the_capture_holder(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 0.5)
+    assert listener._lock.try_acquire()
+    return listener
+
+
+@pytest.mark.parametrize("body", BROKEN_PS.values(), ids=BROKEN_PS)
+def test_a_holder_that_is_not_listening_yet_opens_nothing_while_a_grant_cannot_be_confirmed(
+    world, monkeypatch, tmp_path, body
+):
+    listener = the_capture_holder(monkeypatch)
+    a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path, body)
+    lookups = watched_lookups(monkeypatch)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        time.sleep(3.0)
+        assert source.opens == 0, "it opened the microphone"
+        assert thread.is_alive() and not listener._handing_over and not lock_is_free()
+        assert detail() == grant.KEEPING and cli._keeping(config.listeners())
+        state = config.read_json(config.state_path(os.getpid()))
+        assert state["status"] == "standby" and state["unconfirmed"] == grant.read()["created_at"]
+        assert 1 <= len(lookups) <= 3 + 3, "one look in a while, not at every turn"
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
+
+
+def test_a_stream_that_is_running_goes_on_when_a_grant_cannot_be_confirmed(
+    world, monkeypatch, tmp_path
+):
+    listener = the_capture_holder(monkeypatch)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        wait_for(lambda: source.opens == 1, 5, "it to listen")
+        a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+        time.sleep(2.0)
+        assert thread.is_alive() and not listener._handing_over
+        assert (source.opens, source.closes) == (1, 0)
+        assert detail() != grant.KEEPING
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
+
+
+def test_a_source_that_is_closed_is_not_reopened_while_a_grant_cannot_be_confirmed(
+    world, monkeypatch, tmp_path
+):
+    listener = the_capture_holder(monkeypatch)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        wait_for(lambda: source.opens == 1, 5, "it to listen")
+        a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+        listener._reopen.set()  # a change of mode or of default device
+        wait_for(lambda: source.closes == 1, 5, "it to close")
+        time.sleep(2.0)
+        assert source.opens == 1, "it reopened the microphone"
+        assert detail() == grant.KEEPING and not lock_is_free()
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
+
+
+def test_a_holder_hands_over_once_the_target_can_be_confirmed(world, monkeypatch, tmp_path):
+    listener = the_capture_holder(monkeypatch)
+    a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path, live=True)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        time.sleep(1.0)
+        assert source.opens == 0
+        mend_ps(monkeypatch, tmp_path)
+        thread.join(5.0)
+        assert not thread.is_alive() and listener._handing_over and source.opens == 0
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
+
+
+def test_a_holder_opens_once_the_grant_proves_stale(world, monkeypatch, tmp_path):
+    listener = the_capture_holder(monkeypatch)
+    a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        time.sleep(1.0)
+        assert source.opens == 0
+        mend_ps(monkeypatch, tmp_path)
+        wait_for(lambda: source.opens == 1, 5, "it to open")
+        assert grant.read() == {} and detail() != grant.KEEPING
+        assert config.read_json(config.state_path(os.getpid()))["status"] == "listening"
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
+
+
+GRANT_RESOLVED = {
+    "pause": ("paused", 0),
+    "withdrawn": ("listening", 1),
+    "naming-it": ("listening", 1),
+}
+
+
+@pytest.mark.parametrize("how", GRANT_RESOLVED)
+def test_a_holder_opens_as_control_says_once_the_grant_is_gone(world, monkeypatch, tmp_path, how):
+    listener = the_capture_holder(monkeypatch)
+    listener.write_state("standby")
+    a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    status, opens = GRANT_RESOLVED[how]
+    try:
+        time.sleep(1.0)
+        assert source.opens == 0
+        if how == "pause":
+            grant.pause()  # `ears pause`
+        elif how == "withdrawn":
+            grant.cancel()
+        else:
+            grant.write(os.getpid(), "unit-session")  # `ears resume` here
+        wait_for(
+            lambda: config.read_json(config.state_path(os.getpid())).get("status") == status,
+            5,
+            f"status {status}",
+        )
+        time.sleep(0.6)
+        assert source.opens == opens and detail() != grant.KEEPING
+        assert grant.read() == {}
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()

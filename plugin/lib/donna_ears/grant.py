@@ -9,8 +9,9 @@ one that knows about grants) is stale, and whoever reads it removes it.
 A grant counts for another listener only once the process it names is confirmed
 to be the one that wrote the state: its pid may since have been given to an
 unrelated process. While that cannot be told, no listener that knows about
-grants opens the microphone anew: the holder keeps it and does not hand over,
-and a waiting listener does not serve. The waiting one that got ``mic.lock``
+grants opens the microphone anew: the holder keeps it as it is (a stream that
+is running goes on, a closed one is not opened) and does not hand over, and a
+waiting listener does not serve. The waiting one that got ``mic.lock``
 keeps it, its device closed: free, it would go to a donna 1.1.0 listener, which
 knows nothing of grants. The lookup runs ``ps``, which can stall, so never
 inside ``run/grant.lock``.
