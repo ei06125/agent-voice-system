@@ -719,8 +719,6 @@ class Listener:
                     retry_at = 0.0
                     next_control = 0.0
                     continue
-                if self._stopping():
-                    break  # seen since the loop last looked: do not open for it
                 if unconfirmed:
                     # Nothing new opens while the microphone may be for someone
                     # else; a stream that is running goes on. This one is not:
@@ -735,6 +733,10 @@ class Listener:
                 if kept:
                     kept = False
                     self.write_state("starting")
+                # The last thing before the open, after every write and log
+                # above: a stop that arrived meanwhile must not open the device.
+                if self._stopping():
+                    break
                 try:
                     source.open()
                 except audio.SourceError as exc:

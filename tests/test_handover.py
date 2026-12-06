@@ -2409,3 +2409,37 @@ def test_the_kept_state_is_shown_again_when_a_pause_is_lifted(world, monkeypatch
         listener.stop.set()
         thread.join(3.0)
         listener._lock.release()
+
+
+def test_a_stop_during_the_starting_write_opens_nothing(world, monkeypatch, tmp_path):
+    """Kept closed; the grant proves stale; the state write that announces the
+    open is held; a stop arrives, as the signal handler records it; the write
+    finishes. Nothing slow may sit between the last stop check and the open."""
+    listener = the_capture_holder(monkeypatch)
+    a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+    real_write = listener.write_state
+    held, release = threading.Event(), threading.Event()
+
+    def write_state(status=None, **extra):
+        if status == "starting":
+            held.set()
+            release.wait(5.0)
+        real_write(status, **extra)
+
+    monkeypatch.setattr(listener, "write_state", write_state)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        wait_for(lambda: detail() == grant.KEEPING, 5, "the kept state")
+        mend_ps(monkeypatch, tmp_path)  # the grant proves stale: the open is next
+        wait_for(held.is_set, 5, "the starting write")
+        listener._on_signal(signal.SIGTERM, None)  # all the handler does
+        release.set()
+        thread.join(3.0)
+        assert not thread.is_alive(), "the capture loop did not end"
+        assert source.opens == 0, "it opened the microphone after a stop"
+    finally:
+        release.set()
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
