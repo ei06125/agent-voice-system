@@ -169,20 +169,25 @@ def _vouched(granted: dict, state: dict) -> bool:
     )
 
 
-def _yield_on_vouch(granted: dict, state: dict) -> bool:
-    """Whether a waiting listener lets ``mic.lock`` go on the holder's word: once
-    each time it is given. Getting the lock again means that nobody was waiting
-    behind it, and free, it would go to a donna 1.1.0 listener."""
-    global _yielded
-    vouch = (granted.get("created_at"), granted.get("confirmed_at"))
-    if vouch == _yielded or not _vouched(granted, state):
-        return False
-    _yielded = vouch
-    return True
+def _vouch_key(granted: dict) -> tuple:
+    return (granted.get("created_at"), granted.get("confirmed_at"))
+
+
+def _may_yield(granted: dict, state: dict) -> bool:
+    """Whether a waiting listener may let ``mic.lock`` go on the holder's word:
+    once each time it is given. Getting the lock again means that nobody was
+    waiting behind it, and free, it would go to a donna 1.1.0 listener."""
+    return _vouch_key(granted) != _yielded and _vouched(granted, state)
 
 
 @contextlib.contextmanager
-def _standing(me: tuple[int, str] | None, log: logging.Logger | None, *, releasing: bool = False):
+def _standing(
+    me: tuple[int, str] | None,
+    log: logging.Logger | None,
+    *,
+    releasing: bool = False,
+    waiting: bool = False,
+):
     """``grant.lock`` held, yield the grant, the state of the listener it names
     and the verdict on them (``_judge``), a stale grant already removed.
 
@@ -190,14 +195,20 @@ def _standing(me: tuple[int, str] | None, log: logging.Logger | None, *, releasi
     then read again, and the whole thing redone if it changed. ``me`` is the
     listener asking, which need not look itself up. ``releasing``: the caller
     may let go of the microphone, so only a listener that is waiting for it is
-    looked up, and afresh.
+    looked up, and afresh. ``waiting``: the caller may yield on the holder's
+    word (``_may_yield``); the word is read first, so that a lookup that stalls
+    cannot use it up.
     """
     while True:
         seen = read()
         state = _state_of(seen)
         wanted = state.get("process_start") and (not releasing or state.get("queued"))
         started = ""
-        if wanted and _judge(seen, state, me, "") == "unverified":
+        if (
+            wanted
+            and not (waiting and _may_yield(seen, state))
+            and _judge(seen, state, me, "") == "unverified"
+        ):
             started = _look_up(seen, log, fresh=releasing)
         with _locked():
             granted = read()
@@ -261,9 +272,13 @@ def take(
     """
     if not config.grant_path().exists():
         return "none"
-    with _standing((pid, session_id), log) as (granted, state, verdict):
+    global _yielded
+    with _standing((pid, session_id), log, waiting=waiting) as (granted, state, verdict):
         if verdict == "unverified":
-            return "other" if waiting and _yield_on_vouch(granted, state) else "unverified"
+            if waiting and _may_yield(granted, state):
+                _yielded = _vouch_key(granted)
+                return "other"
+            return "unverified"
         if verdict != "usable":
             return "none"
         if not names(granted, pid, session_id):

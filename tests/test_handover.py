@@ -2054,3 +2054,65 @@ def test_a_waiter_yields_once_on_each_vouch(monkeypatch, tmp_path):
     finally:
         listener.stop.set()
         waiting.join(3.0)
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_waiters_whose_lookups_time_out_do_not_use_up_the_vouch(world, tmp_path, count):
+    """Each lookup that times out takes a second of the two the vouch lasts."""
+    ps = Breakable(tmp_path, BROKEN_PS["times out"])
+    a = world.session("session-a").listen()
+    a.wait("listening")
+    waiters = []
+    for number in range(count):
+        waiters.append(ps.session(world, f"session-w{number}").listen())
+        waiters[-1].queued()
+    target = world.session("session-t").listen()
+    target.queued()
+    pollers = world.pollers(1)
+    ps.flag.touch()
+    assert target.ears("resume").returncode == 0
+    target.wait("listening", 10)
+    assert all(waiter.events() == [] for waiter in waiters)
+    assert won_by_pollers(world, pollers) == []
+    assert world.most_devices_open_at_once() == 1
+
+
+def test_a_waiter_that_yields_on_a_fresh_vouch_looks_nothing_up(monkeypatch, tmp_path):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 30.0)
+    a_vouched_grant()
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    lookups = watched_lookups(monkeypatch)
+    real = grant.take
+    answers: list[tuple[str, int]] = []
+
+    def take(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        answers.append((verdict, len(lookups)))  # lookups made by then
+        return verdict
+
+    monkeypatch.setattr(grant, "take", take)
+    waiting, _result = waiting_on(listener)
+    try:
+        wait_for(lambda: len(answers) >= 2, 3, "it to take again")
+        assert answers[0] == ("other", 0)
+        assert answers[1] == ("unverified", 1), "the vouch is spent: looked up as before"
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
+
+
+@pytest.mark.parametrize("vouch", NO_VOUCH.values(), ids=NO_VOUCH)
+def test_a_vouch_that_does_not_stand_is_looked_up_as_before(monkeypatch, tmp_path, vouch):
+    listener = make_listener(monkeypatch)
+    a_vouched_grant(**vouch)
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    lookups = watched_lookups(monkeypatch)
+    verdicts = counted_takes(monkeypatch)
+    waiting, _result = waiting_on(listener)
+    try:
+        wait_for(lambda: verdicts, 5, "it to look")
+        assert verdicts == ["unverified"] and len(lookups) == 1
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
