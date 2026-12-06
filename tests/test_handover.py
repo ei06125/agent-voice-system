@@ -2326,3 +2326,86 @@ def test_a_retried_open_is_not_made_on_an_old_look_at_the_grant(world, monkeypat
         listener.stop.set()
         thread.join(3.0)
         listener._lock.release()
+
+
+class FailsFirstOpen(SteadySource):
+    """Its first open fails after a moment, as a busy device does; counts the calls."""
+
+    def __init__(self, slow: float = 0.15) -> None:
+        super().__init__()
+        self.slow = slow
+        self.calls = 0
+        self.failed_at = 0.0
+
+    def open(self) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            time.sleep(self.slow)
+            self.failed_at = time.monotonic()
+            raise audio.SourceError("busy")
+        self.opens += 1
+
+
+@pytest.mark.parametrize("command", ["a grant that cannot be confirmed", "ears pause"])
+def test_a_retried_open_follows_a_fresh_look_at_control_at_codexs_timings(
+    world, monkeypatch, tmp_path, command
+):
+    """The first open fails at 0.15 s; the last look at control is the one before
+    it; a command lands 1.9 s later, 0.1 s before the retry, and the next look
+    would be 5 s away: the retry must look first."""
+    listener = the_capture_holder(monkeypatch)
+    monkeypatch.setattr(listen, "OPEN_BACKOFF_S", 2.0, raising=False)
+    monkeypatch.setattr(listen, "CONTROL_POLL_S", 5.0, raising=False)
+    source = FailsFirstOpen()
+    thread = capturing(listener, source)
+    try:
+        wait_for(lambda: source.failed_at, 5, "the first open to fail")
+        time.sleep(max(0.0, source.failed_at + 1.9 - time.monotonic()))
+        if command == "ears pause":
+            grant.pause()
+        else:
+            a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+        time.sleep(1.0)  # the retry was due 0.1 s after the command
+        assert source.calls == 1, "it opened again on an old look at control"
+        assert thread.is_alive() and not lock_is_free()
+        state = config.read_json(config.state_path(os.getpid()))
+        if command == "ears pause":
+            assert state["status"] == "paused"
+        else:
+            assert state["status"] == "standby" and state["detail"] == grant.KEEPING
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
+
+
+def test_the_kept_state_is_shown_again_when_a_pause_is_lifted(world, monkeypatch, tmp_path):
+    """Kept closed, then `ears pause` (the state says paused), then `ears resume`
+    in another session whose target cannot be confirmed: the state must say kept
+    again, not stay paused."""
+    listener = the_capture_holder(monkeypatch)
+    target = a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        wait_for(lambda: detail() == grant.KEEPING, 5, "the kept state")
+        grant.pause()
+        wait_for(
+            lambda: config.read_json(config.state_path(os.getpid())).get("status") == "paused",
+            5,
+            "paused",
+        )
+        with grant._locked():  # the pause lifted and a new grant, as one step
+            config.write_control(paused=False)
+            config.write_json_atomic(
+                config.grant_path(),
+                {"pid": target, "session_id": "target", "created_at": time.time()},
+            )
+        wait_for(lambda: detail() == grant.KEEPING, 5, "the kept state again")
+        assert source.opens == 0 and not lock_is_free()
+        state = config.read_json(config.state_path(os.getpid()))
+        assert state["status"] == "standby" and state["unconfirmed"] == grant.read()["created_at"]
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()

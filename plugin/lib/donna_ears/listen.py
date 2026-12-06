@@ -51,6 +51,7 @@ HANDOVER_TARGET_S = 10.0  # for the other listener to queue, before its resume i
 HANDOVER_SETTLE_S = 2.0  # after letting go of the lock: how long for it to be taken
 YIELD_S = 0.1  # a waiter that got a lock meant for another stays away this long
 OPEN_BACKOFF_S = 2.0  # the wait after a failed open; raised to the number of failures, 30 s at most
+CONTROL_POLL_S = 0.3  # how often capture looks at the grant and at `control.json`
 
 # Speaking and listening at once. While a reply is played through loudspeakers
 # the microphone hears it, and voice detection cannot tell it from the user, so
@@ -661,7 +662,7 @@ class Listener:
             now = time.monotonic()
 
             if now >= next_control:
-                next_control = now + 0.3
+                next_control = now + CONTROL_POLL_S
                 # Looked at and used up in one step: a later pause or resume
                 # must not be undone.
                 verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
@@ -683,6 +684,7 @@ class Listener:
                         self._submit(segmenter.flush(time.time()))
                         source.close()
                         opened = False
+                        kept = False  # the state now says paused, not kept
                         self.write_state("paused")
 
             if now >= next_state:
