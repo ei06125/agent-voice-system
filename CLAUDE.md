@@ -34,7 +34,8 @@ When the plugin is enabled, a `SessionStart` hook has already told you what the
   waiter waits.
 - **A failed process lookup falls on the side of silence.** While `grant.py`
   cannot confirm the listener a grant names, no waiting listener serves and
-  the holder does not hand over.
+  the holder does not hand over. The waiter that got `mic.lock` keeps it, its
+  device closed.
 - **Every write of `control.json` goes through `grant.py`**, under
   `run/grant.lock`: a writer outside it can undo `ears pause`. Nothing slow
   runs inside that lock.

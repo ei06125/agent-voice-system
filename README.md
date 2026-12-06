@@ -294,8 +294,9 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
 - Before the microphone moves, `/bin/ps` has to confirm that the process the
   request names is still the listener that asked. While it cannot, no other
   session on this version opens the microphone: the holder keeps it, and
-  waiting sessions do not take it over, even if none then holds it. (One still
-  running 1.1.0 knows nothing of the request and can take a free microphone.)
+  waiting sessions do not take it over. If no session holds it, one of those
+  waiting keeps it closed, so that one still running 1.1.0, which knows nothing
+  of the request, cannot take it either.
   `ears resume` and `ears status` say so. Meanwhile the request stands, and
   `ears pause` or a new `ears resume` replaces it. The exception is a holder
   that had already begun to hand over: if the check has still not succeeded

@@ -10,8 +10,10 @@ A grant counts for another listener only once the process it names is confirmed
 to be the one that wrote the state: its pid may since have been given to an
 unrelated process. While that cannot be told, no listener that knows about
 grants opens the microphone anew: the holder keeps it and does not hand over,
-and a waiting listener does not serve. The lookup runs ``ps``, which can stall,
-so never inside ``run/grant.lock``.
+and a waiting listener does not serve. The waiting one that got ``mic.lock``
+keeps it, its device closed: free, it would go to a donna 1.1.0 listener, which
+knows nothing of grants. The lookup runs ``ps``, which can stall, so never
+inside ``run/grant.lock``.
 
 Every read-then-change happens under ``run/grant.lock``, so that removing an
 old grant cannot remove a newer one. So does every write of ``control.json``,
@@ -40,9 +42,15 @@ PROTOCOL = 2
 
 UNATTENDED = "unattended session"  # the state detail of a listener that never listens
 
+# The state detail of a waiting listener that holds ``mic.lock``, device closed.
+KEEPING = (
+    "keeping the microphone closed: the session `ears resume` named cannot be confirmed "
+    "(`ears pause` withdraws that)"
+)
+
 LOOKUP_RETRY_S = 2.0  # how long a lookup stands, before the process is asked about again
 _looked: tuple[tuple, float, str] = ((), 0.0, "")  # the grant, until when, what was read
-_reported = False  # a lookup that fails is logged once
+_reported = False  # a lookup that fails is logged once, until one works again
 
 
 @contextlib.contextmanager
@@ -129,7 +137,9 @@ def _look_up(granted: dict, log: logging.Logger | None, *, fresh: bool) -> str:
         return started
     started = config.process_start(pid)
     _looked = (key, time.monotonic() + LOOKUP_RETRY_S, started)
-    if not started and log and not _reported and config.pid_alive(pid):
+    if started:
+        _reported = False
+    elif log and not _reported and config.pid_alive(pid):
         _reported = True
         log.warning(
             "grant: cannot read when pid %s started (%s): not handing the microphone to it",
@@ -209,8 +219,8 @@ def take(
     ``"mine"``: the grant named it; it is used up and the microphone unpaused.
     ``"leaving"``: it names a listener that is ending, and is left unused.
     ``"other"``: the microphone is for someone else. ``"unverified"``: it names
-    someone else who cannot be confirmed; a waiting listener must not serve,
-    and a holder does not hand over. ``"none"``: no grant.
+    someone else who cannot be confirmed; a waiting listener keeps the lock and
+    does not serve, and a holder does not hand over. ``"none"``: no grant.
     """
     if not config.grant_path().exists():
         return "none"

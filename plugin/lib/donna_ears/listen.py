@@ -342,9 +342,8 @@ class Listener:
         return True
 
     def _sit_out(self) -> None:
-        """Stay off the lock until looking again can tell more: waiters that went
-        on taking it would pass it between them. A grant that goes, or that now
-        names this listener, ends the wait."""
+        """Wait, holding the lock, until looking again can tell more. A grant
+        that goes, or that now names this listener, ends the wait."""
         until = time.monotonic() + grant.LOOKUP_RETRY_S
         while (
             time.monotonic() < until
@@ -361,43 +360,53 @@ class Listener:
         simply came free, None when asked to stop first.
         """
         announced = deferred = False
-        while not self._stopping():
-            self._learn_start()
-            lock = MicLock()
-            if not lock.try_acquire():
-                if not announced:
-                    announced = True
-                    self.log.info("standby: another session holds the microphone")
-                # `queued`: about to block, so a holder handing over to this
-                # listener may let go.
-                with self._state_lock:
-                    self._state.pop("device", None)
-                self._unconfirmed = None  # about to block, no longer looking
-                self.write_state(
-                    "standby", detail="another session holds the microphone", queued=True
-                )
-                if not self._block_on(lock):
+        lock: MicLock | None = None  # taken, and not this listener's to use yet
+        try:
+            while not self._stopping():
+                self._learn_start()
+                if lock is None:
+                    lock = MicLock()
+                    if not lock.try_acquire():
+                        if not announced:
+                            announced = True
+                            self.log.info("standby: another session holds the microphone")
+                        # `queued`: about to block, so a holder handing over to
+                        # this listener may let go.
+                        with self._state_lock:
+                            self._state.pop("device", None)
+                        self._unconfirmed = None  # about to block, no longer looking
+                        self.write_state(
+                            "standby", detail="another session holds the microphone", queued=True
+                        )
+                        if not self._block_on(lock):
+                            return None
+                verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
+                if verdict == "leaving":
                     return None
-            verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
-            if verdict == "leaving":
+                self._note_grant(verdict)
+                if verdict not in ("other", "unverified"):
+                    self._lock, lock = lock, None
+                    with self._state_lock:
+                        self._state["queued"] = False
+                    return verdict == "mine"
+                if verdict == "other":
+                    lock.release()
+                    lock = None
+                if not deferred:
+                    deferred = True
+                    self.log.info("standby: the microphone is for another session")
+                # Not confirmed: the lock stays here, the device unopened. Free,
+                # it would go to a donna 1.1.0 listener, which ignores grants.
+                detail = "another session holds the microphone" if lock is None else grant.KEEPING
+                self.write_state("standby", detail=detail, queued=False)
+                if lock is None:
+                    self.stop.wait(YIELD_S)
+                else:
+                    self._sit_out()
+            return None
+        finally:
+            if lock is not None:
                 lock.release()
-                return None
-            self._note_grant(verdict)
-            if verdict not in ("other", "unverified"):
-                self._lock = lock
-                with self._state_lock:
-                    self._state["queued"] = False
-                return verdict == "mine"
-            lock.release()
-            if not deferred:
-                deferred = True
-                self.log.info("standby: the microphone is for another session")
-            self.write_state("standby", detail="another session holds the microphone", queued=False)
-            if verdict == "unverified":
-                self._sit_out()
-            else:
-                self.stop.wait(YIELD_S)
-        return None
 
     def _block_on(self, lock: MicLock) -> bool:
         """Block on the lock, on a thread, so that a stop is still obeyed. A

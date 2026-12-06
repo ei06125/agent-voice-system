@@ -39,6 +39,12 @@ STANDBY_PAUSED_NOTE = (
     "asks. `ears status` shows who has it.\n"
 )
 
+KEPT_NOTE = (
+    "\nRight now no session is listening: the microphone is kept closed because the session "
+    "`ears resume` named cannot be confirmed. `ears status` shows it, and `ears pause` "
+    "withdraws that request. Run `ears pause` or `ears resume` only when the user asks.\n"
+)
+
 PAUSED_NOTE = (
     "\nRight now the microphone is paused, so nothing is heard until `ears resume` is run. "
     "Run it only when the user asks.\n"
@@ -177,6 +183,11 @@ def _active(listeners: list[dict]) -> dict | None:
     return None
 
 
+def _keeping(listeners: list[dict]) -> bool:
+    """Whether a waiting listener holds ``mic.lock``, its device closed."""
+    return any(item.get("detail") == grant.KEEPING for item in listeners)
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -305,7 +316,7 @@ def cmd_resume(args) -> int:  # noqa: ARG001
     listeners = config.listeners()
     mine = _mine(listeners)
     if not mine:
-        if not _active(listeners):
+        if not (_active(listeners) or _keeping(listeners)):
             print("ears: no active listener to resume.")
         else:
             print(
@@ -606,7 +617,10 @@ def cmd_context(args) -> int:  # noqa: ARG001
     # At startup the listener has not yet reset the switches for this session.
     speak = bool(cfg["speak"]) if source == "startup" else _speak_setting(cfg)
     paused = config.read_control()["paused"]  # outlasts the session that paused
-    if other:
+    kept = _keeping(listeners)
+    if kept:
+        note = KEPT_NOTE
+    elif other:
         note = STANDBY_PAUSED_NOTE if paused else STANDBY_NOTE
     else:
         note = PAUSED_NOTE if paused else ""
@@ -615,7 +629,12 @@ def cmd_context(args) -> int:  # noqa: ARG001
         "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}
     }
     if source in ("startup", "resume"):
-        if other and paused:
+        if kept:
+            out["systemMessage"] = (
+                "donna ears: standby - the microphone is kept closed because the session "
+                "`ears resume` named cannot be confirmed (`ears status` shows it)"
+            )
+        elif other and paused:
             out["systemMessage"] = (
                 "donna ears: standby, and the microphone is paused - another Claude Code session "
                 "holds it, and it stays closed until `ears resume` (run here, it takes the "

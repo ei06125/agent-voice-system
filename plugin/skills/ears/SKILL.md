@@ -47,6 +47,8 @@ Things to keep straight:
   so run it only when the user asks; otherwise
   this one takes over when that session ends. If `ears resume` reports that the
   holder runs an older donna, pass on which session to restart or stop.
+  If `ears status` instead says a listener is keeping the microphone closed
+  because a session cannot be confirmed, no session is listening: pass that on.
 - Settings live in `~/.donna/config.json` under an `"ears"` key (`device`,
   `language`, `model`, `pause_s`, `speak`, `voice`, ...). They are read when a
   session starts.

@@ -1499,7 +1499,7 @@ def test_a_waiter_that_cannot_check_the_target_never_opens_the_microphone(world,
     grant.write(target.pid, "target")  # the holder can check it, and lets go
     a.wait("standby", 10)
     time.sleep(5.0)
-    assert c.events() == [] and c.status == "standby"
+    assert c.events() == [] and c.status == "standby" and not lock_is_free()
     assert a.events() == ["server-start", "open", "close", "server-stop"]
     assert 1 <= ps.lookups(c) <= (time.monotonic() - began) / 2.0 + 1
 
@@ -1523,7 +1523,7 @@ def test_nobody_serves_while_a_stale_grant_cannot_be_checked(world, tmp_path):
     began = time.monotonic()
     b, c = waiters_with_a_stale_grant_they_cannot_check(world, ps)
     time.sleep(5.0)
-    assert b.events() == [] and c.events() == []
+    assert b.events() == [] and c.events() == [] and not lock_is_free()
     for waiter in (b, c):
         assert ps.lookups(waiter) <= (time.monotonic() - began) / 2.0 + 1
     assert b.ears("pause").returncode == 0
@@ -1569,7 +1569,7 @@ def counted_takes(monkeypatch) -> list[str]:
 
 
 @pytest.mark.parametrize("body", BROKEN_PS.values(), ids=BROKEN_PS)
-def test_a_waiter_takes_the_lock_rarely_while_it_cannot_check(world, monkeypatch, tmp_path, body):
+def test_a_waiter_keeps_the_lock_while_it_cannot_check(world, monkeypatch, tmp_path, body):
     listener = make_listener(monkeypatch)
     a_stale_queued_target(world)
     stand_in_ps(monkeypatch, tmp_path, body)
@@ -1578,7 +1578,7 @@ def test_a_waiter_takes_the_lock_rarely_while_it_cannot_check(world, monkeypatch
     try:
         time.sleep(1.8)
         assert waiting.is_alive() and result == [], "it must not serve"
-        assert len(verdicts) == 1 and lock_is_free()
+        assert len(verdicts) == 1 and not lock_is_free()
     finally:
         listener.stop.set()
         waiting.join(8.0)
@@ -1593,6 +1593,7 @@ def test_a_waiter_sitting_out_takes_a_grant_that_now_names_it(world, monkeypatch
     waiting, result = waiting_on(listener)
     try:
         time.sleep(0.6)
+        assert not lock_is_free()
         grant.write(os.getpid(), "unit-session")  # `ears resume` here
         waiting.join(3.0)
         assert result == [True]
@@ -1710,3 +1711,171 @@ def test_a_listener_reads_its_own_start_again_while_it_waits(monkeypatch, tmp_pa
         listener.stop.set()
         waiting.join(3.0)
         held.release()
+
+
+# ------------------------------------- the waiter that got the lock keeps it
+
+
+@pytest.mark.parametrize("target", ["stale", "live"])
+def test_an_old_listener_does_not_get_the_lock_while_the_target_cannot_be_checked(
+    world, tmp_path, target
+):
+    """A donna 1.1.0 listener knows nothing of grants: a free lock is its
+    microphone."""
+    ps = Breakable(tmp_path)
+    held = listen.MicLock()
+    assert held.try_acquire()
+    waiters = [ps.session(world, name).listen() for name in ("session-b", "session-c")]
+    for waiter in waiters:
+        waiter.queued()
+    pollers = world.pollers(1)
+    ps.flag.touch()
+    if target == "stale":
+        a_stale_queued_target(world)
+    else:
+        grant.write(a_target_that_never_queues(world).pid, "target")
+    held.release()
+    time.sleep(2 * grant.LOOKUP_RETRY_S + 1.0)
+    assert won_by_pollers(world, pollers) == []
+    assert [waiter.events() for waiter in waiters] == [[], []]
+    assert not lock_is_free()
+
+
+def a_waiter_keeping_the_lock(world: World, ps: Breakable):
+    """The only waiting listener, handed the lock while a grant is there that it
+    cannot confirm. No holder."""
+    held = listen.MicLock()
+    assert held.try_acquire()
+    waiter = ps.session(world, "session-w").listen()
+    waiter.queued()
+    ps.flag.touch()
+    a_stale_queued_target(world)
+    held.release()
+    wait_for(lambda: waiter.state().get("unconfirmed"), 10, "it to say it cannot confirm")
+    time.sleep(0.3)
+    return waiter
+
+
+@pytest.mark.parametrize("how", ["stop", "signal"])
+def test_a_stop_releases_the_kept_lock(world, monkeypatch, tmp_path, how):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 30.0)
+    a_stale_queued_target(world)
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    waiting, result = waiting_on(listener)
+    try:
+        wait_for(lambda: listener._unconfirmed, 5, "it to find it cannot confirm")
+        time.sleep(0.2)
+        assert not lock_is_free(), "kept while it sits out"
+        if how == "stop":
+            listener.stop.set()
+        else:
+            listener._on_signal(signal.SIGTERM, None)
+        waiting.join(5.0)
+        assert result == [None] and lock_is_free()
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
+
+
+def test_a_failing_waiter_releases_the_kept_lock(world, monkeypatch, tmp_path):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 0.2)
+    a_stale_queued_target(world)
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    real = grant.take
+    calls: list[str] = []
+
+    def take(*args, **kwargs):
+        if calls:
+            raise OSError("no more")
+        calls.append(real(*args, **kwargs))
+        return calls[-1]
+
+    monkeypatch.setattr(grant, "take", take)
+    with pytest.raises(OSError):
+        listener._wait_for_microphone()
+    assert calls == ["unverified"] and lock_is_free()
+
+
+def test_a_live_target_gets_the_kept_lock_within_one_retry_once_lookups_work(world, tmp_path):
+    ps = Breakable(tmp_path)
+    keeper = a_waiter_keeping_the_lock(world, ps)
+    assert not lock_is_free(), "the waiter gave the lock back"
+    target = world.session("session-b").listen()
+    target.queued()
+    out = target.ears("resume")
+    assert "cannot be confirmed yet" in out.stdout, out.stdout
+    assert target.events() == [] and keeper.events() == []
+    seen = ps.lookups(keeper)
+    wait_for(lambda: ps.lookups(keeper) > seen, 10, "a lookup that has just failed")
+    ps.flag.unlink()
+    began = time.monotonic()
+    wait_for(lambda: target.events("server-start"), 15, "the target to get the lock")
+    delay = time.monotonic() - began
+    print(f"target had the lock {delay:.2f} s after lookups worked again")
+    assert delay <= grant.LOOKUP_RETRY_S + 1.0
+    target.wait("listening")
+    assert keeper.events() == [] and grant.read() == {}
+
+
+def test_the_waiter_that_kept_the_lock_serves_once_the_grant_proves_stale(world, tmp_path):
+    ps = Breakable(tmp_path)
+    keeper = a_waiter_keeping_the_lock(world, ps)
+    assert not lock_is_free(), "the waiter gave the lock back"
+    other = ps.session(world, "session-v").listen()
+    other.queued()
+    ps.flag.unlink()
+    keeper.wait("listening", 10)
+    assert grant.read() == {} and other.events() == []
+
+
+def test_status_does_not_say_another_holds_it_when_a_waiter_keeps_the_lock(world, tmp_path):
+    keeper = a_waiter_keeping_the_lock(world, Breakable(tmp_path))
+    first = keeper.ears("status").stdout.splitlines()[0]
+    assert first.startswith("ears: waiting - keeping the microphone closed"), first
+    assert "`ears pause`" in first and "another session holds" not in first
+    out = keeper.ears("resume")  # run where the lock is kept: nothing to confirm
+    assert "listening - this session has the microphone" in out.stdout, out.stdout
+
+
+def test_resume_from_no_listener_points_at_a_session_while_the_lock_is_kept(world, tmp_path):
+    a_waiter_keeping_the_lock(world, Breakable(tmp_path))
+    out = world.session("no-listener").ears("resume")
+    assert out.returncode == 1
+    assert "in the session that should hear" in out.stdout, out.stdout
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["live", "paused"])
+def test_a_new_session_is_not_told_it_is_live_while_the_lock_is_kept(
+    world, capsys, monkeypatch, tmp_path, paused
+):
+    config.write_control(paused=paused)
+    a_waiter_keeping_the_lock(world, Breakable(tmp_path))
+    monkeypatch.setenv("CLAUDE_PID", "999999")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "newcomer")
+    out = context(capsys, monkeypatch)
+    assert "live" not in out["systemMessage"], out["systemMessage"]
+    assert "cannot be confirmed" in out["systemMessage"]
+    note = out["hookSpecificOutput"]["additionalContext"]
+    assert "cannot be confirmed" in note and "`ears pause`" in note
+
+
+def test_a_later_outage_of_the_lookup_is_logged_again(monkeypatch, tmp_path):
+    listener = make_listener(monkeypatch)
+    a_waiter_that_is(queued=False)
+    said = logged(monkeypatch, listener)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 0.0)
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    script = Path(config.PS)
+
+    def outages() -> int:
+        return len([message for message in said if "cannot read when" in message])
+
+    assert grant.live(listener.log) is None and grant.live(listener.log) is None
+    assert outages() == 1
+    script.write_text('#!/bin/sh\nexec /bin/ps "$@"\n')
+    assert grant.live(listener.log) is not None
+    script.write_text("#!/bin/sh\nexit 1\n")
+    assert grant.live(listener.log) is None and grant.live(listener.log) is None
+    assert outages() == 2
