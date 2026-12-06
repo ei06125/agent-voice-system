@@ -50,6 +50,7 @@ HANDOVER_DRAIN_S = 4.0  # at most this long for the transcription still in fligh
 HANDOVER_TARGET_S = 10.0  # for the other listener to queue, before its resume is withdrawn
 HANDOVER_SETTLE_S = 2.0  # after letting go of the lock: how long for it to be taken
 YIELD_S = 0.1  # a waiter that got a lock meant for another stays away this long
+OPEN_BACKOFF_S = 2.0  # the wait after a failed open; raised to the number of failures, 30 s at most
 
 # Speaking and listening at once. While a reply is played through loudspeakers
 # the microphone hears it, and voice detection cannot tell it from the user, so
@@ -711,6 +712,11 @@ class Listener:
                     self._tick(False, now - last_voice)
                     self.stop.wait(0.2)
                     continue
+                if retry_at:
+                    # A retry is due: look at the grant again before it.
+                    retry_at = 0.0
+                    next_control = 0.0
+                    continue
                 if self._stopping():
                     break  # seen since the loop last looked: do not open for it
                 if unconfirmed:
@@ -735,7 +741,7 @@ class Listener:
                     self.log.warning("open failed (%s): %s", failures, exc)
                     if failures >= 3:
                         self.error_once("open", f"cannot open the microphone: {exc}")
-                    retry_at = time.monotonic() + min(30.0, 2.0**failures)
+                    retry_at = time.monotonic() + min(30.0, OPEN_BACKOFF_S**failures)
                     continue
                 failures = 0
                 opened = True

@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from donna_ears import cli, config, events, grant, listen, stt, voice
+from donna_ears import audio, cli, config, events, grant, listen, stt, voice
 from donna_ears.batcher import Utterance
 from donna_ears.segmenter import Segment
 from handover_stand_ins import HEARD
@@ -2292,6 +2292,35 @@ def test_a_holder_opens_as_control_says_once_the_grant_is_gone(world, monkeypatc
         )
         time.sleep(0.6)
         assert source.opens == opens and detail() != grant.KEEPING
+        assert grant.read() == {}
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+        listener._lock.release()
+
+
+def test_a_retried_open_is_not_made_on_an_old_look_at_the_grant(world, monkeypatch, tmp_path):
+    """An open fails; the grant that cannot be confirmed appears just after the
+    loop last looked at it, and the retry is due before it looks again."""
+    listener = the_capture_holder(monkeypatch)
+    monkeypatch.setattr(listen, "OPEN_BACKOFF_S", 0.1, raising=False)
+
+    class FailsOnce(SteadySource):
+        def open(self) -> None:
+            self.opens += 1
+            if self.opens == 1:
+                a_grant_that_cannot_be_confirmed(world, monkeypatch, tmp_path)
+                raise audio.SourceError("no device yet")
+
+    source = FailsOnce()
+    thread = capturing(listener, source)
+    try:
+        wait_for(lambda: source.opens == 1, 5, "the first open")
+        time.sleep(1.5)
+        assert source.opens == 1, "it opened again with the grant there"
+        assert detail() == grant.KEEPING and thread.is_alive() and not lock_is_free()
+        mend_ps(monkeypatch, tmp_path)  # the grant proves stale
+        wait_for(lambda: source.opens == 2, 5, "the retry")
         assert grant.read() == {}
     finally:
         listener.stop.set()
