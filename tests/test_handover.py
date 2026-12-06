@@ -519,7 +519,7 @@ def test_a_resume_during_the_handover_keeps_the_microphone_here(monkeypatch):
     try:
         listener.write_state("standby")
         grant.write(os.getpid(), "unit-session")
-        assert listener._let_go() is True
+        assert let_go_within(listener) is True
         assert not lock_is_free() and grant.read() == {}
     finally:
         listener._lock.release()
@@ -672,6 +672,19 @@ def letting_go(listener) -> tuple[threading.Thread, list]:
     return thread, result
 
 
+def let_go_within(listener, seconds: float = 10.0) -> bool | None:
+    """What ``_let_go()`` answers. One that never does fails the test instead
+    of hanging it; ``seconds`` is far above the waits the tests set."""
+    thread, result = letting_go(listener)
+    thread.join(seconds)
+    if thread.is_alive():
+        listener.stop.set()  # ends its loop
+        thread.join(3.0)
+        pytest.fail(f"_let_go() had not answered after {seconds:g} s")
+    assert result, "_let_go() raised"
+    return result[0]
+
+
 def test_the_lock_is_not_let_go_before_the_target_is_waiting_for_it(monkeypatch):
     listener = make_listener(monkeypatch)
     monkeypatch.setattr(listen, "HANDOVER_SETTLE_S", 0.1)
@@ -696,7 +709,7 @@ def test_a_grant_withdrawn_just_before_the_release_keeps_the_lock(monkeypatch):
     try:
         a_waiter_that_is(queued=True)
         grant.cancel()
-        assert listener._let_go() is False
+        assert let_go_within(listener) is False
         assert not lock_is_free()
     finally:
         listener._lock.release()
@@ -1164,7 +1177,7 @@ def test_an_ending_holder_still_lets_go_to_a_waiting_target(monkeypatch):
     try:
         a_waiter_that_is(queued=True)
         listener.stop.set()
-        assert listener._let_go() is None
+        assert let_go_within(listener) is None
         assert lock_is_free()
     finally:
         listener._lock.release()
@@ -1332,7 +1345,7 @@ def test_the_lock_is_never_held_across_a_lookup(monkeypatch):
         assert free == [True]
         verdict = grant.take(os.getpid(), "unit-session", leaving=lambda: False)
         assert verdict == "other"
-        assert listener._let_go() is None
+        assert let_go_within(listener) is None
         assert len(free) >= 3 and all(free)
     finally:
         listener._lock.release()
@@ -1610,7 +1623,7 @@ def test_the_microphone_is_never_let_go_on_an_earlier_lookup(monkeypatch):
         a_waiter_that_is(queued=True)
         assert grant.take(os.getpid(), "unit-session", leaving=lambda: False) == "other"
         monkeypatch.setattr(config, "process_start", lambda pid: "")
-        assert listener._let_go() is False
+        assert let_go_within(listener) is False
         assert not lock_is_free()
     finally:
         listener._lock.release()
@@ -1673,7 +1686,7 @@ def test_a_state_without_a_start_time_is_not_taken_at_its_word(world, monkeypatc
     del state["process_start"]
     config.write_json_atomic(config.state_path(stranger), {**state, **recorded})
     try:
-        assert listener._let_go() is False and not lock_is_free()
+        assert let_go_within(listener) is False and not lock_is_free()
         grant.write(stranger, "target")
         assert grant.take(os.getpid(), "unit-session", leaving=lambda: False) == "unverified"
     finally:
