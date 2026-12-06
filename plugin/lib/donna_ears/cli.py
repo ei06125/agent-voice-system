@@ -41,8 +41,9 @@ STANDBY_PAUSED_NOTE = (
 
 KEPT_NOTE = (
     "\nRight now no session is listening: the microphone is kept closed because the session "
-    "`ears resume` named cannot be confirmed. `ears status` shows it, and `ears pause` "
-    "withdraws that request. Run `ears pause` or `ears resume` only when the user asks.\n"
+    "`ears resume` named cannot be confirmed. `ears status` shows it, `ears pause` withdraws "
+    "that request, and `ears stop` in the session keeping the microphone lets it go. Run any "
+    "of these, or `ears resume`, only when the user asks.\n"
 )
 
 PAUSED_NOTE = (
@@ -298,12 +299,16 @@ def _after_resume(pid: int, session_id: str) -> str:
         if time.monotonic() >= deadline:
             break
         time.sleep(0.1)
-    if granted and _unconfirmed(granted, config.listeners()):
-        return (
+    listeners = config.listeners()
+    if granted and _unconfirmed(granted, listeners):
+        out = (
             "ears: resume requested, but the move cannot be confirmed yet: a `/bin/ps` lookup "
             "is failing.\n      The microphone does not move until it works; `ears status` shows "
             "it, and `ears pause` withdraws the request."
         )
+        if _keeping(listeners):
+            out += "\n      `ears stop` in the session keeping it closed lets go of it."
+        return out
     if granted:
         return "ears: resume requested; this session is first in line. Check `ears status`."
     if status in ("starting", "error"):

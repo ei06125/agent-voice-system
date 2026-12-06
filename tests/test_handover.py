@@ -1644,6 +1644,7 @@ def test_resume_says_the_move_cannot_be_confirmed_and_status_shows_it(world, tmp
     assert out.returncode == 0, out.stderr
     assert "cannot be confirmed yet" in out.stdout and "`ears status`" in out.stdout
     assert "first in line" not in out.stdout
+    assert "`ears stop`" not in out.stdout, "no session is keeping the lock"
     assert a.status == "listening" and b.events() == []
     for who in (a, b):
         assert "cannot be confirmed yet" in who.ears("status").stdout
@@ -1793,9 +1794,23 @@ def test_a_failing_waiter_releases_the_kept_lock(world, monkeypatch, tmp_path):
         return calls[-1]
 
     monkeypatch.setattr(grant, "take", take)
-    with pytest.raises(OSError):
-        listener._wait_for_microphone()
-    assert calls == ["unverified"] and lock_is_free()
+    caught: list[OSError] = []
+
+    def wait() -> None:
+        try:
+            listener._wait_for_microphone()
+        except OSError as exc:
+            caught.append(exc)
+
+    waiting = threading.Thread(target=wait, daemon=True)
+    waiting.start()
+    try:
+        waiting.join(10.0)
+        assert not waiting.is_alive(), "it had not taken again after 10 s"
+        assert caught and calls == ["unverified"] and lock_is_free()
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
 
 
 def test_a_live_target_gets_the_kept_lock_within_one_retry_once_lookups_work(world, tmp_path):
@@ -1806,6 +1821,7 @@ def test_a_live_target_gets_the_kept_lock_within_one_retry_once_lookups_work(wor
     target.queued()
     out = target.ears("resume")
     assert "cannot be confirmed yet" in out.stdout, out.stdout
+    assert "`ears stop` in the session keeping it" in out.stdout, out.stdout
     assert target.events() == [] and keeper.events() == []
     seen = ps.lookups(keeper)
     wait_for(lambda: ps.lookups(keeper) > seen, 10, "a lookup that has just failed")
@@ -1835,6 +1851,7 @@ def test_status_does_not_say_another_holds_it_when_a_waiter_keeps_the_lock(world
     first = keeper.ears("status").stdout.splitlines()[0]
     assert first.startswith("ears: waiting - keeping the microphone closed"), first
     assert "`ears pause`" in first and "another session holds" not in first
+    assert "`ears stop` in the session keeping it" in first, first
     out = keeper.ears("resume")  # run where the lock is kept: nothing to confirm
     assert "listening - this session has the microphone" in out.stdout, out.stdout
 
@@ -1879,3 +1896,161 @@ def test_a_later_outage_of_the_lookup_is_logged_again(monkeypatch, tmp_path):
     script.write_text("#!/bin/sh\nexit 1\n")
     assert grant.live(listener.log) is None and grant.live(listener.log) is None
     assert outages() == 2
+
+
+def test_stop_in_the_keeping_session_lets_the_target_have_it(world, tmp_path):
+    keeper = a_waiter_keeping_the_lock(world, Breakable(tmp_path))
+    target = world.session("session-b").listen()
+    target.queued()
+    assert target.ears("resume").returncode == 0
+    assert keeper.ears("stop").returncode == 0
+    target.wait("listening", 10)
+
+
+# ------------------------------------------------ the holder vouches for the target
+
+
+@pytest.mark.parametrize("body", BROKEN_PS.values(), ids=BROKEN_PS)
+def test_a_waiter_that_cannot_check_does_not_keep_the_target_from_it(world, tmp_path, body):
+    """The holder has just confirmed the target: the waiter ahead of it in the
+    queue lets go on that, and only lets go."""
+    ps = Breakable(tmp_path, body)
+    a = world.session("session-a").listen()
+    a.wait("listening")
+    w = ps.session(world, "session-w").listen()
+    w.queued()
+    target = world.session("session-t").listen()
+    target.queued()
+    pollers = world.pollers(1)
+    ps.flag.touch()
+    out = target.ears("resume")
+    assert out.returncode == 0, out.stderr
+    target.wait("listening", 10)
+    assert w.events() == [] and w.status == "standby"
+    assert won_by_pollers(world, pollers) == []
+    assert world.most_devices_open_at_once() == 1
+
+
+def a_vouched_grant(*, queued: bool = True, age: float = 0.0, **fields) -> int:
+    """A grant for another live listener, as a holder leaves it on letting go."""
+    pid = a_waiter_that_is(queued)
+    vouch = {"confirmed": config.process_start(pid), "confirmed_at": time.time() - age}
+    config.write_json_atomic(config.grant_path(), {**grant.read(), **vouch, **fields})
+    return pid
+
+
+def test_the_holder_vouches_for_the_target_before_it_lets_go(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_SETTLE_S", 0.1)
+    assert listener._lock.try_acquire()
+    pid = a_waiter_that_is(queued=True)
+    seen: list[dict] = []
+    release = listener._lock.release
+
+    def releasing() -> None:
+        seen.append(grant.read())
+        release()
+
+    monkeypatch.setattr(listener._lock, "release", releasing)
+    try:
+        before = time.time()
+        assert let_go_within(listener) is None
+        assert seen[0].get("confirmed") == config.process_start(pid)
+        assert before <= seen[0]["confirmed_at"] <= time.time()
+        assert grant.read() == seen[0]
+        grant.write(pid, "other")  # asked again: not vouched for
+        assert "confirmed" not in grant.read() and "confirmed_at" not in grant.read()
+        grant.pause()
+        assert grant.read() == {}
+    finally:
+        release()
+
+
+def test_a_waiter_yields_on_a_fresh_vouch_and_keeps_the_lock_after_it(monkeypatch, tmp_path):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 1.0)
+    a_vouched_grant()
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    verdicts = counted_takes(monkeypatch)
+    waiting, result = waiting_on(listener)
+    try:
+        wait_for(lambda: "other" in verdicts, 0.8, "it to yield")
+        wait_for(lambda: listener._state.get("detail") == grant.KEEPING, 6, "the vouch to run out")
+        assert not lock_is_free() and verdicts[-1] == "unverified"
+        assert set(verdicts) == {"other", "unverified"}
+        assert waiting.is_alive() and result == [], "a vouch never lets it serve"
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
+
+
+NO_VOUCH = {
+    "expired": {"age": 2.1},
+    "from-the-future": {"age": -5.0},
+    "another-process": {"confirmed": "Thu Jan  1 00:00:00 1970"},
+    "not-queued": {"queued": False},
+    "not-a-time": {"confirmed_at": "now"},
+}
+
+
+@pytest.mark.parametrize("vouch", NO_VOUCH.values(), ids=NO_VOUCH)
+def test_a_vouch_that_does_not_stand_leaves_the_lock_kept(monkeypatch, tmp_path, vouch):
+    listener = make_listener(monkeypatch)
+    a_vouched_grant(**vouch)
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    verdicts = counted_takes(monkeypatch)
+    waiting, _result = waiting_on(listener)
+    try:
+        wait_for(lambda: verdicts, 5, "it to look")
+        time.sleep(0.3)
+        assert verdicts == ["unverified"] and not lock_is_free()
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)
+
+
+def test_a_holder_never_lets_go_on_a_vouch(monkeypatch, tmp_path):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_TARGET_S", 0.3)
+    assert listener._lock.try_acquire()
+    a_vouched_grant()
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    try:
+        assert let_go_within(listener) is False
+        assert not lock_is_free()
+    finally:
+        listener._lock.release()
+
+
+def test_a_serving_holder_does_not_start_to_hand_over_on_a_vouch(monkeypatch, tmp_path):
+    listener = make_listener(monkeypatch)
+    listener.vad = types.SimpleNamespace(reset_states=lambda: None)
+    a_vouched_grant()
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    source = QuietSource()
+    thread = threading.Thread(target=listener._capture, args=(source,), daemon=True)
+    thread.start()
+    try:
+        time.sleep(1.0)
+        assert thread.is_alive() and not listener._handing_over
+        assert source.opens == 1
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+
+
+def test_a_waiter_yields_once_on_each_vouch(monkeypatch, tmp_path):
+    """Getting the lock again means nobody was waiting behind: let go over and
+    over, it would go to a donna 1.1.0 listener."""
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(grant, "LOOKUP_RETRY_S", 30.0)
+    a_vouched_grant()
+    stand_in_ps(monkeypatch, tmp_path, "exit 1")
+    verdicts = counted_takes(monkeypatch)
+    waiting, _result = waiting_on(listener)
+    try:
+        time.sleep(1.5)
+        assert verdicts == ["other", "unverified"] and not lock_is_free()
+    finally:
+        listener.stop.set()
+        waiting.join(3.0)

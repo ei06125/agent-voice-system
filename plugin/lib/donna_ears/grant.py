@@ -15,6 +15,11 @@ keeps it, its device closed: free, it would go to a donna 1.1.0 listener, which
 knows nothing of grants. The lookup runs ``ps``, which can stall, so never
 inside ``run/grant.lock``.
 
+A holder that lets go writes into the grant that it has just confirmed the
+target. A waiting listener that cannot look for itself may then, once and
+within ``LOOKUP_RETRY_S``, let ``mic.lock`` go so that the target gets it, and
+does nothing else on that word.
+
 Every read-then-change happens under ``run/grant.lock``, so that removing an
 old grant cannot remove a newer one. So does every write of ``control.json``,
 by the listener or a command: each replaces the whole file, and `ears pause`
@@ -45,12 +50,13 @@ UNATTENDED = "unattended session"  # the state detail of a listener that never l
 # The state detail of a waiting listener that holds ``mic.lock``, device closed.
 KEEPING = (
     "keeping the microphone closed: the session `ears resume` named cannot be confirmed "
-    "(`ears pause` withdraws that)"
+    "(`ears pause` withdraws that; `ears stop` in the session keeping it lets go)"
 )
 
 LOOKUP_RETRY_S = 2.0  # how long a lookup stands, before the process is asked about again
 _looked: tuple[tuple, float, str] = ((), 0.0, "")  # the grant, until when, what was read
 _reported = False  # a lookup that fails is logged once, until one works again
+_yielded: tuple = ()  # the vouch this process has let ``mic.lock`` go on
 
 
 @contextlib.contextmanager
@@ -149,6 +155,32 @@ def _look_up(granted: dict, log: logging.Logger | None, *, fresh: bool) -> str:
     return started
 
 
+def _vouched(granted: dict, state: dict) -> bool:
+    """Whether the holder confirmed this grant's target a moment ago (``let_go``),
+    and the target's state still says what it did then."""
+    recorded = state.get("process_start")
+    confirmed_at = granted.get("confirmed_at")
+    return (
+        bool(recorded)
+        and granted.get("confirmed") == recorded
+        and bool(state.get("queued"))
+        and isinstance(confirmed_at, float)
+        and 0 <= time.time() - confirmed_at < LOOKUP_RETRY_S
+    )
+
+
+def _yield_on_vouch(granted: dict, state: dict) -> bool:
+    """Whether a waiting listener lets ``mic.lock`` go on the holder's word: once
+    each time it is given. Getting the lock again means that nobody was waiting
+    behind it, and free, it would go to a donna 1.1.0 listener."""
+    global _yielded
+    vouch = (granted.get("created_at"), granted.get("confirmed_at"))
+    if vouch == _yielded or not _vouched(granted, state):
+        return False
+    _yielded = vouch
+    return True
+
+
 @contextlib.contextmanager
 def _standing(me: tuple[int, str] | None, log: logging.Logger | None, *, releasing: bool = False):
     """``grant.lock`` held, yield the grant, the state of the listener it names
@@ -213,6 +245,7 @@ def take(
     log: logging.Logger | None = None,
     *,
     leaving: Callable[[], bool],
+    waiting: bool = False,
 ) -> str:
     """For a listener that holds ``mic.lock``: may it use the microphone?
 
@@ -221,12 +254,16 @@ def take(
     ``"other"``: the microphone is for someone else. ``"unverified"``: it names
     someone else who cannot be confirmed; a waiting listener keeps the lock and
     does not serve, and a holder does not hand over. ``"none"``: no grant.
+
+    ``waiting``: the caller is not serving, only waiting for the microphone. It
+    gets ``"other"``, not ``"unverified"``, once while the holder's word that it
+    confirmed the target is fresh.
     """
     if not config.grant_path().exists():
         return "none"
-    with _standing((pid, session_id), log) as (granted, _state, verdict):
+    with _standing((pid, session_id), log) as (granted, state, verdict):
         if verdict == "unverified":
-            return "unverified"
+            return "other" if waiting and _yield_on_vouch(granted, state) else "unverified"
         if verdict != "usable":
             return "none"
         if not names(granted, pid, session_id):
@@ -272,6 +309,13 @@ def let_go(
                 return "unverified" if state.get("queued") else "wait"
             _remove()
             return "expired"
+        # A waiting listener that cannot look the target up may get the lock
+        # first: this tells it to let go (``take``).
+        with contextlib.suppress(OSError):
+            config.write_json_atomic(
+                config.grant_path(),
+                {**granted, "confirmed": state.get("process_start"), "confirmed_at": time.time()},
+            )
         release()
         return "released"
 

@@ -380,7 +380,9 @@ class Listener:
                         )
                         if not self._block_on(lock):
                             return None
-                verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
+                verdict = grant.take(
+                    os.getpid(), self.session_id, self.log, leaving=self._stopping, waiting=True
+                )
                 if verdict == "leaving":
                     return None
                 self._note_grant(verdict)
