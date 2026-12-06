@@ -296,8 +296,10 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   session on this version opens the microphone: the holder keeps it, and
   waiting sessions do not take it over, even if none then holds it. (One still
   running 1.1.0 knows nothing of the request and can take a free microphone.)
-  `ears resume` and `ears status` say so; `ears pause` or a new `ears resume`
-  replaces the request.
+  `ears resume` and `ears status` say so. Meanwhile the request stands, and
+  `ears pause` or a new `ears resume` replaces it. The exception is a holder
+  that had already begun to hand over: if the check has still not succeeded
+  within 10 seconds, it withdraws the request and keeps the microphone.
 - When the holder ends and nobody has asked, a waiting session takes over. If
   the microphone was paused it stays paused, closed, until `ears resume` is run
   somewhere, even when that is in a session started days later. `ears pause`
