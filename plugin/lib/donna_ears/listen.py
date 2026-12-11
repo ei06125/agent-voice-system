@@ -9,7 +9,8 @@ model, and stops it when the session ends. Everything here follows from that:
   must not outlive its session. Claude Code sends SIGTERM on a normal exit; a
   watchdog covers the case where Claude Code itself is killed.
 * Only one listener may hold the microphone. A second session waits its turn
-  instead of hearing, and answering, the same words.
+  instead of hearing, and answering, the same words. `ears resume` in a waiting
+  session moves the microphone to it (grant.py).
 * An utterance that is only the key phrase is not speech for the model: it runs
   the configured command (keyphrase.py) and is neither delivered nor stored.
 """
@@ -27,7 +28,7 @@ import sys
 import threading
 import time
 
-from . import audio, config, events, indicator, owner, ownercheck, stt, textfilter, voice
+from . import audio, config, events, grant, indicator, owner, ownercheck, stt, textfilter, voice
 from .batcher import Batcher, Utterance
 from .keyphrase import KeyPhrase
 from .lock import FileLock
@@ -43,6 +44,14 @@ ERROR_REPEAT_S = 300.0  # the same complaint at most once per five minutes
 # what: an open microphone must never outlive its session because a teardown
 # call got stuck.
 STOP_DEADLINE_S = 5.0
+
+# Handing the microphone to another session (`ears resume` there).
+HANDOVER_DRAIN_S = 4.0  # at most this long for the transcription still in flight
+HANDOVER_TARGET_S = 10.0  # for the other listener to queue, before its resume is withdrawn
+HANDOVER_SETTLE_S = 2.0  # after letting go of the lock: how long for it to be taken
+YIELD_S = 0.1  # a waiter that got a lock meant for another stays away this long
+OPEN_BACKOFF_S = 2.0  # the wait after a failed open; raised to the number of failures, 30 s at most
+CONTROL_POLL_S = 0.3  # how often capture looks at the grant and at `control.json`
 
 # Speaking and listening at once. While a reply is played through loudspeakers
 # the microphone hears it, and voice detection cannot tell it from the user, so
@@ -112,9 +121,20 @@ class Listener:
         self.owner_pid = int(os.environ.get("CLAUDE_PID") or 0) or os.getppid()
         self.session_id = os.environ.get("CLAUDE_CODE_SESSION_ID") or f"manual-{os.getpid()}"
         self.started_at = time.time()
+        self.process_start = config.process_start(os.getpid())
+        self._start_retry_at = 0.0
+        if not self.process_start:
+            log.warning(
+                "cannot read this process's own start time (%s): until it can, no holder "
+                "will hand it the microphone",
+                config.PS,
+            )
+        self._unconfirmed: float | None = None  # a grant it cannot confirm, by created_at
         self.batcher = Batcher(cfg)
         self.transcript = TranscriptLog(self.session_id)
         self.server: stt.WhisperServer | None = None
+        self._server_lock = threading.Lock()  # a restart of it excludes handing over
+        self._retiring = False
         self.vad = None
         self._stt_queue: queue.Queue = queue.Queue(maxsize=64)
         self._errors: dict[str, float] = {}
@@ -122,6 +142,9 @@ class Listener:
         self._state: dict = {}
         self._reopen = threading.Event()
         self._probing = threading.Event()
+        self._lock = MicLock()  # replaced by the one a waiting thread acquired
+        self._handing_over = False
+        self._generation = 0  # moves on each handover: late transcriptions are dropped
         self.utterances = 0
         self.rejected = 0
         self.pushed = 0
@@ -152,6 +175,9 @@ class Listener:
             self._state.update(extra)
             self._state.update(
                 pid=os.getpid(),
+                protocol=grant.PROTOCOL,
+                process_start=self.process_start,
+                unconfirmed=self._unconfirmed,
                 claude_pid=self.owner_pid,
                 session_id=self.session_id,
                 started_at=self.started_at,
@@ -251,30 +277,31 @@ class Listener:
             self.owner_pid,
             self.args.input_file or "microphone",
         )
-        lock = MicLock()
         try:
             if os.environ.get("CLAUDE_CODE_SESSION_ATTENDED", "1").lower() in ("0", "false"):
                 # Nobody is sitting at this session; it has no business listening.
-                self.write_state("standby", detail="unattended session")
+                self.write_state("standby", detail=grant.UNATTENDED)
                 self.stop.wait()
                 return 0
-            announced = False
-            while not lock.try_acquire():
-                if not announced:
-                    announced = True
-                    self.log.info("standby: another session holds the microphone")
-                    self.write_state("standby", detail="another session holds the microphone")
-                if self.stop.wait(2.0):
+            granted: bool | None = None
+            while True:
+                if granted is None:
+                    granted = self._wait_for_microphone()
+                if granted is None or self._stopping():
                     return 0
-            return self._serve()
+                code = self._serve(granted)
+                if code is not None:
+                    return code
+                granted = self._let_go()
         except Exception:  # noqa: BLE001
             self.log.exception("listener crashed")
             return 1
         finally:
             if self.server:
                 self.server.stop()
-            lock.release()
+            self._lock.release()
             try:
+                grant.cancel(os.getpid())
                 config.state_path(os.getpid()).unlink()
             except OSError:
                 pass
@@ -287,6 +314,196 @@ class Listener:
             )
             self._done.set()
 
+    # ------------------------------------------------------------- the queue
+
+    def _learn_start(self) -> None:
+        """A listener that could not read its own start time cannot be handed
+        the microphone: while it waits, it tries again."""
+        if self.process_start or time.monotonic() < self._start_retry_at:
+            return
+        self._start_retry_at = time.monotonic() + grant.LOOKUP_RETRY_S
+        self.process_start = config.process_start(os.getpid())
+        if self.process_start:
+            self.log.info("read this process's own start time")
+            if "status" in self._state:
+                self.write_state()
+
+    def _note_grant(self, verdict: str) -> bool:
+        """Record whether the grant that stands names a listener this one cannot
+        confirm; `ears resume` and `ears status` read it in the state. True when
+        that changed."""
+        created = grant.read().get("created_at") if verdict == "unverified" else None
+        if created == self._unconfirmed:
+            return False
+        self._unconfirmed = created
+        if created:
+            self.log.warning(
+                "grant: cannot confirm the listener `ears resume` named: "
+                "the microphone does not move to it"
+            )
+        return True
+
+    def _sit_out(self) -> None:
+        """Wait, holding the lock, until looking again can tell more. A grant
+        that goes, or that now names this listener, ends the wait."""
+        until = time.monotonic() + grant.LOOKUP_RETRY_S
+        while (
+            time.monotonic() < until
+            and grant.awaiting_another(os.getpid(), self.session_id)
+            and not self.stop.wait(0.1)
+            and not self._stopping()
+        ):
+            self._learn_start()
+
+    def _wait_for_microphone(self) -> bool | None:
+        """Wait until ``mic.lock`` is this listener's to use.
+
+        True when `ears resume` named this listener, False when the microphone
+        simply came free, None when asked to stop first.
+        """
+        announced = deferred = False
+        lock: MicLock | None = None  # taken, and not this listener's to use yet
+        try:
+            while not self._stopping():
+                self._learn_start()
+                if lock is None:
+                    lock = MicLock()
+                    if not lock.try_acquire():
+                        if not announced:
+                            announced = True
+                            self.log.info("standby: another session holds the microphone")
+                        # `queued`: about to block, so a holder handing over to
+                        # this listener may let go.
+                        with self._state_lock:
+                            self._state.pop("device", None)
+                        self._unconfirmed = None  # about to block, no longer looking
+                        self.write_state(
+                            "standby", detail="another session holds the microphone", queued=True
+                        )
+                        if not self._block_on(lock):
+                            return None
+                verdict = grant.take(
+                    os.getpid(), self.session_id, self.log, leaving=self._stopping, waiting=True
+                )
+                if verdict == "leaving":
+                    return None
+                self._note_grant(verdict)
+                if verdict not in ("other", "unverified"):
+                    self._lock, lock = lock, None
+                    with self._state_lock:
+                        self._state["queued"] = False
+                    return verdict == "mine"
+                if verdict == "other":
+                    lock.release()
+                    lock = None
+                if not deferred:
+                    deferred = True
+                    self.log.info("standby: the microphone is for another session")
+                # Not confirmed: the lock stays here, the device unopened. Free,
+                # it would go to a donna 1.1.0 listener, which ignores grants.
+                detail = "another session holds the microphone" if lock is None else grant.KEEPING
+                self.write_state("standby", detail=detail, queued=False)
+                if lock is None:
+                    self.stop.wait(YIELD_S)
+                else:
+                    self._sit_out()
+            return None
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _block_on(self, lock: MicLock) -> bool:
+        """Block on the lock, on a thread, so that a stop is still obeyed. A
+        thread left blocked dies with the process, and its lock with it."""
+        acquired = threading.Event()
+        failed: list[OSError] = []
+
+        def acquire() -> None:
+            try:
+                lock.acquire()
+            except OSError as exc:
+                failed.append(exc)
+            acquired.set()
+
+        threading.Thread(target=acquire, name="mic-queue", daemon=True).start()
+        while not acquired.wait(0.2):
+            if self._stopping():
+                return False
+            self._learn_start()
+        if failed:
+            raise failed[0]
+        if self._stopping():
+            lock.release()
+            return False
+        return True
+
+    def _let_go(self) -> bool | None:
+        """Release the microphone lock to the listener `ears resume` named,
+        once it is waiting for it. The device is already closed.
+
+        None when released, or when this listener is ending. Otherwise the lock
+        is kept and this listener serves again: True when `ears resume` has
+        since run here, False when the grant has gone (its listener died or did
+        not queue in time, or `ears pause` withdrew it) and ``control.json``
+        says whether to listen.
+        """
+        waiting_for: dict = {}
+        deadline = 0.0
+
+        def overdue(granted: dict) -> bool:
+            nonlocal waiting_for, deadline
+            if granted != waiting_for:  # a newer resume gets the whole time
+                waiting_for, deadline = granted, time.monotonic() + HANDOVER_TARGET_S
+                self.log.info(
+                    "handover: waiting for pid %s to queue for the microphone", granted["pid"]
+                )
+            return time.monotonic() >= deadline
+
+        while True:
+            verdict = grant.let_go(
+                os.getpid(),
+                self.session_id,
+                self._lock.release,
+                leaving=self._stopping,
+                overdue=overdue,
+                log=self.log,
+            )
+            if verdict not in ("wait", "unverified"):
+                break
+            if self._note_grant(verdict):
+                self.write_state()
+            if self.stop.wait(0.05) or self._stopping():
+                return None
+        if verdict == "leaving":
+            return None
+        self._note_grant(verdict)  # published by the next state written
+        if verdict == "mine":
+            return True
+        if verdict == "expired":
+            self.log.warning(
+                "handover: pid %s did not queue, or could not be checked, within %.0f s: "
+                "resume withdrawn, the microphone stays here",
+                waiting_for["pid"],
+                HANDOVER_TARGET_S,
+            )
+            return False
+        if verdict == "none":
+            self.log.info("handover: called off, the microphone stays here")
+            return False
+        self.log.info("handover: released the microphone")
+        self.write_state("standby", detail="another session holds the microphone", queued=False)
+
+        # Do not queue up again before it has been taken, unless it is already
+        # on its way back here.
+        deadline = time.monotonic() + HANDOVER_SETTLE_S
+        while (
+            time.monotonic() < deadline
+            and grant.awaiting_another(os.getpid(), self.session_id)
+            and not self.stop.wait(0.02)
+        ):
+            pass
+        return None
+
     def _fatal(self, message: str) -> int:
         if self._stopping():
             # The speech server and the download share our process group, so a
@@ -297,21 +514,29 @@ class Listener:
         self.write_state("error", detail=message)
         return EXIT_FATAL
 
-    def _serve(self) -> int:
-        # Every session starts out listening, in its configured mode, whatever
-        # the last one left behind. A listener that is restarted within a
-        # session keeps what the user chose in it.
-        if config.read_json(config.control_path()).get("session") != self.session_id:
-            config.write_control(
-                paused=False,
-                mode=str(self.cfg["mode"]),
-                speak=bool(self.cfg["speak"]),
-                speaker=str(self.cfg["speaker"]),
-                session=self.session_id,
-            )
+    def _serve(self, granted: bool = False) -> int | None:
+        """Hold the microphone. The exit status, or None once it is handed over."""
+        # Every session starts out in its configured mode, whatever the last
+        # one left behind. A listener that is restarted within a session keeps
+        # what the user chose in it. Paused stays paused whoever takes over:
+        # only `ears resume` (a grant, taken before this) opens it again.
+        grant.start_session(
+            self.session_id,
+            mode=str(self.cfg["mode"]),
+            speak=bool(self.cfg["speak"]),
+            speaker=str(self.cfg["speaker"]),
+        )
+        if granted:
+            self.log.info("grant: `ears resume` gave this session the microphone")
+        self._handing_over = False
+        self._reopen.clear()
         self.write_state("starting")
 
-        if not self.args.input_file and indicator.mode(self.cfg) != "off":
+        if (
+            self.indicator is None
+            and not self.args.input_file
+            and indicator.mode(self.cfg) != "off"
+        ):
             # Started now, hidden, so that building it the first time overlaps
             # the speech model loading. It is shown when the microphone opens.
             self.indicator = indicator.Indicator(self.cfg, self.log, stopping=self._stopping)
@@ -330,6 +555,7 @@ class Listener:
             except (stt.SttError, subprocess.SubprocessError, OSError) as exc:
                 return self._fatal(f"could not download the speech model: {exc}")
 
+        self._retiring = False
         self.server = stt.WhisperServer(self.cfg, self.log)
         try:
             self.server.start()
@@ -338,8 +564,11 @@ class Listener:
 
         from silero_vad_notorch import load_silero_vad
 
-        self.vad = load_silero_vad()
-        threading.Thread(target=self._stt_worker, name="stt", daemon=True).start()
+        self.vad = self.vad or load_silero_vad()
+        self._stt_queue = queue.Queue(maxsize=64)
+        threading.Thread(
+            target=self._stt_worker, args=(self.server, self._stt_queue), name="stt", daemon=True
+        ).start()
 
         if self.args.input_file:
             source = audio.FileSource(
@@ -352,9 +581,48 @@ class Listener:
             if self.indicator:
                 source = indicator.GuardedSource(source, self.indicator)
         try:
-            return self._capture(source)
+            code = self._capture(source)
         finally:
             source.close()
+        if not self._handing_over:
+            return code
+        self.write_state("standby", detail="handing the microphone over")
+        self._retire()
+        return None
+
+    def _retire(self) -> None:
+        """Stop serving, the source already closed: finish what was heard,
+        deliver it and stop the speech server."""
+        self._retiring = True  # no restart of the speech server from here on
+        segments = self._stt_queue
+        deadline = time.monotonic() + HANDOVER_DRAIN_S
+        while segments.unfinished_tasks and time.monotonic() < deadline:
+            if self.stop.wait(0.05):
+                break
+        self._generation += 1
+        late = segments.unfinished_tasks
+        if late:
+            self.dropped_segments += late
+            self.log.warning("handover: %s segment(s) not transcribed in time: dropped", late)
+        while True:
+            try:
+                segments.get_nowait()
+            except queue.Empty:
+                break
+            segments.task_done()
+        segments.put(None)  # ends the worker
+        self._flush()
+        # A restart begun before this is ended, not waited out: a start-up can
+        # take minutes, and the next holder must not meet a second server.
+        while not self._server_lock.acquire(timeout=0.1):
+            if self.server:
+                self.server.kill()
+        try:
+            server, self.server = self.server, None
+        finally:
+            self._server_lock.release()
+        if server:
+            server.stop()
 
     # ---------------------------------------------------------------- capture
 
@@ -370,7 +638,9 @@ class Listener:
         )
         paused = False
         opened = False
+        unconfirmed = kept = False  # a grant for another listener that cannot be confirmed
         failures = 0
+        retry_at = 0.0
         ended = False
         now = time.monotonic()
         last_voice = now
@@ -392,16 +662,29 @@ class Listener:
             now = time.monotonic()
 
             if now >= next_control:
-                next_control = now + 0.3
+                next_control = now + CONTROL_POLL_S
+                # Looked at and used up in one step: a later pause or resume
+                # must not be undone.
+                verdict = grant.take(os.getpid(), self.session_id, self.log, leaving=self._stopping)
+                unconfirmed = verdict == "unverified"
+                if self._note_grant(verdict):
+                    self.write_state()
+                if verdict == "other":
+                    self.log.info("handover: `ears resume` ran in another session")
+                    self._submit(segmenter.flush(time.time()))
+                    self._handing_over = True
+                    break
                 control = config.read_control()
                 self._apply_control(control)
                 if control["paused"] != paused:
                     paused = control["paused"]
                     self.log.info("paused -> %s", paused)
+                    retry_at = 0.0
                     if paused:
                         self._submit(segmenter.flush(time.time()))
                         source.close()
                         opened = False
+                        kept = False  # the state now says paused, not kept
                         self.write_state("paused")
 
             if now >= next_state:
@@ -421,8 +704,39 @@ class Listener:
                 self._submit(segmenter.flush(time.time()))
                 source.close()
                 opened = False
+                next_control = 0.0  # look at the grant again before opening
+                continue
 
             if not opened:
+                if now < retry_at:
+                    # Not one long sleep: pause and `ears resume` elsewhere
+                    # must still be seen.
+                    self._tick(False, now - last_voice)
+                    self.stop.wait(0.2)
+                    continue
+                if retry_at:
+                    # A retry is due: look at the grant again before it.
+                    retry_at = 0.0
+                    next_control = 0.0
+                    continue
+                if unconfirmed:
+                    # Nothing new opens while the microphone may be for someone
+                    # else; a stream that is running goes on. This one is not:
+                    # the lock stays here, the device closed.
+                    if not kept:
+                        kept = True
+                        self.log.info("capture: the grant cannot be confirmed: not opening")
+                        self.write_state("standby", detail=grant.KEEPING, queued=False)
+                    self._tick(False, now - last_voice)
+                    self.stop.wait(0.2)
+                    continue
+                if kept:
+                    kept = False
+                    self.write_state("starting")
+                # The last thing before the open, after every write and log
+                # above: a stop that arrived meanwhile must not open the device.
+                if self._stopping():
+                    break
                 try:
                     source.open()
                 except audio.SourceError as exc:
@@ -431,7 +745,7 @@ class Listener:
                     self.log.warning("open failed (%s): %s", failures, exc)
                     if failures >= 3:
                         self.error_once("open", f"cannot open the microphone: {exc}")
-                    self.stop.wait(min(30.0, 2.0**failures))
+                    retry_at = time.monotonic() + min(30.0, OPEN_BACKOFF_S**failures)
                     continue
                 failures = 0
                 opened = True
@@ -455,6 +769,7 @@ class Listener:
                     self.log.warning("no audio for 3 s: reopening %s", source.name)
                     source.close()
                     opened = False
+                    next_control = 0.0  # look at the grant again before opening
                 self._tick(segmenter.in_speech, now - last_voice)
                 continue
             last_frame = now
@@ -603,42 +918,59 @@ class Listener:
             self.log.warning("transcription backlog full: dropped %.1fs", segment.duration)
 
     def _transcribe(self, samples) -> tuple[str, str]:
-        assert self.server is not None
+        server = self.server
+        if server is None:
+            return "", ""  # handed over
+
+        def over() -> bool:
+            """Done with this server: no restart of it, and nothing to report."""
+            return self._stopping() or self._retiring or self.server is not server
+
         try:
-            return self.server.transcribe(samples)
+            return server.transcribe(samples)
         except stt.SttError as exc:
-            if self._stopping():
+            if over():
                 return "", ""
             self.log.warning("transcription failed, restarting whisper-server: %s", exc)
         try:
-            self.server.stop()
-            self.server.start()
-            return self.server.transcribe(samples)
+            with self._server_lock:
+                if over():
+                    return "", ""
+                server.stop()
+                if over():
+                    return "", ""
+                server.start()
+            return server.transcribe(samples)
         except stt.SttError as exc:
-            self.error_once("stt", f"speech recognition is failing: {exc}")
+            if not over():
+                self.error_once("stt", f"speech recognition is failing: {exc}")
             return "", ""
 
-    def _stt_worker(self) -> None:
-
-        try:
-            started = time.monotonic()
-            self.server.warm_up()
-            self.log.info("model warm in %.1fs", time.monotonic() - started)
-        except stt.SttError as exc:
-            self.log.warning("warm-up failed: %s", exc)
-        while True:
-            segment = self._stt_queue.get()
+    def _stt_worker(self, server, segments: queue.Queue) -> None:
+        """One per time this listener serves; ``None`` in the queue ends it."""
+        if server is not None:
             try:
+                started = time.monotonic()
+                server.warm_up()
+                self.log.info("model warm in %.1fs", time.monotonic() - started)
+            except stt.SttError as exc:
+                self.log.warning("warm-up failed: %s", exc)
+        while True:
+            segment = segments.get()
+            try:
+                if segment is None:
+                    return
                 self._handle(segment)
             except Exception:  # noqa: BLE001 - one bad clip must not end the session
                 self.log.exception("transcription worker error")
             finally:
-                self._stt_queue.task_done()
+                segments.task_done()
 
     def _handle(self, segment) -> None:
         """One segment: whose voice (if checked), then words, then delivery."""
         import numpy as np
 
+        generation = self._generation
         samples = np.concatenate(segment.frames)
         try:
             check = self.owner.assess(segment, samples)
@@ -658,6 +990,8 @@ class Listener:
             return
         started = time.monotonic()
         raw, language = self._transcribe(samples)
+        if generation != self._generation:
+            return  # the microphone moved on while this was being transcribed
         text = textfilter.accept(raw) if raw else None
         self.log.info(
             "utterance %.1fs (voiced %.1fs) transcribed in %.1fs: %s",

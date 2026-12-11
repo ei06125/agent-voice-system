@@ -25,5 +25,6 @@ Speaking back: `ears say "<text>"` speaks through the user's headphones or speak
 
 Controls, run with Bash (`ears` is on PATH): ears status | ears pause | ears resume | ears mode live|notes | ears tail -n 20 | ears since 15m | ears say "..." | ears voice on|off|stop
    - `ears pause` closes the microphone. You cannot hear a spoken "resume": tell the user to type it, or to ask you in text.
+   - `ears resume` gives the microphone to this session, taking it from whichever session has it. Run it only when the user asks for it: never run it unasked, not even because this session hears nothing.
    - When the user says they are going into a meeting or a call, or asks you to just take notes, switch to `ears mode notes` (one digest a minute) and back to `ears mode live` afterwards.
    - A line starting "[ears" is the listener reporting on itself ("[ears error] ..."). Pass it on to the user in one line.

@@ -27,6 +27,21 @@ When the plugin is enabled, a `SessionStart` hook has already told you what the
   In particular the signal handler must not take a lock, log, or call
   `Event.set()`: three SIGTERMs arrive together at session end, Python nests the
   handler, and a lock taken there deadlocks with the microphone open.
+- **Only `ears resume` moves the microphone** (`grant.py`). Waiting listeners
+  block on `mic.lock` and let go of it when a grant names another; `paused`
+  survives a change of holder. Run `tests/test_handover.py` after touching
+  either, and `uv run python tests/handover_winrate.py` after changing how a
+  waiter waits.
+- **A failed process lookup falls on the side of silence.** While `grant.py`
+  cannot confirm the listener a grant names, no waiting listener serves, the
+  holder does not hand over, and no source is opened (`source.open()` in
+  `_capture`; a stream already running goes on). The waiter that got `mic.lock`
+  keeps it, its device closed. The one exception only lets go: a holder that
+  has just confirmed the target says so in the grant, and a waiter may yield on
+  that, once.
+- **Every write of `control.json` goes through `grant.py`**, under
+  `run/grant.lock`: a writer outside it can undo `ears pause`. Nothing slow
+  runs inside that lock.
 - **The microphone must not be open without the indicator, nor the indicator
   up without the microphone.** `indicator.GuardedSource` wraps the microphone
   so that every open and close passes through it; open the microphone through

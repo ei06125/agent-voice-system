@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, config
+from . import __version__, config, grant
 
 # What the model is told at the start of every session. A notification from a
 # monitor is, to the model, anonymous background output: this text is what
@@ -26,8 +26,32 @@ PROTOCOL_FILE = Path(__file__).with_name("protocol.md")
 
 STANDBY_NOTE = (
     "\nRight now another Claude Code session holds the microphone, so this session hears "
-    "nothing. It takes over automatically if that session ends. `ears status` shows who has it.\n"
+    "nothing. `ears resume` in this session takes the microphone away from that session. "
+    "Run it only when the user asks. Otherwise this session takes over if that one ends. "
+    "`ears status` shows who has it.\n"
 )
+
+STANDBY_PAUSED_NOTE = (
+    "\nRight now another Claude Code session holds the microphone, and it is paused. This "
+    "session is on the waiting list: it hears nothing, and the microphone stays closed until "
+    "`ears resume` is run, even if that session ends and this one takes over. `ears resume` in "
+    "this session also takes the microphone away from that session. Run it only when the user "
+    "asks. `ears status` shows who has it.\n"
+)
+
+KEPT_NOTE = (
+    "\nRight now no session is listening: the microphone is kept closed because the session "
+    "`ears resume` named cannot be confirmed. `ears status` shows it, `ears pause` withdraws "
+    "that request, and `ears stop` in the session keeping the microphone lets it go. Run any "
+    "of these, or `ears resume`, only when the user asks.\n"
+)
+
+PAUSED_NOTE = (
+    "\nRight now the microphone is paused, so nothing is heard until `ears resume` is run. "
+    "Run it only when the user asks.\n"
+)
+
+HANDOVER_WAIT_S = 5.0  # how long `ears resume` waits for the microphone to arrive
 
 
 def protocol() -> str:
@@ -59,24 +83,26 @@ def _ancestors(limit: int = 8) -> list[int]:
     return found
 
 
-def _mine(listeners: list[dict]) -> dict | None:
-    """The listener that belongs to the Claude Code session running this command."""
+def _own(listeners: list[dict]) -> list[dict]:
+    """The listeners of the Claude Code session running this command."""
     claude_pid = os.environ.get("CLAUDE_PID", "")
     if claude_pid.isdigit():
-        for listener in listeners:
-            if int(listener.get("claude_pid") or 0) == int(claude_pid):
-                return listener
+        found = [item for item in listeners if int(item.get("claude_pid") or 0) == int(claude_pid)]
+        if found:
+            return found
     if listeners:
         above = set(_ancestors())
-        for listener in listeners:
-            if int(listener.get("claude_pid") or 0) in above:
-                return listener
+        found = [item for item in listeners if int(item.get("claude_pid") or 0) in above]
+        if found:
+            return found
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if session:
-        for listener in listeners:
-            if listener.get("session_id") == session:
-                return listener
-    return None
+    return [item for item in listeners if session and item.get("session_id") == session]
+
+
+def _mine(listeners: list[dict]) -> dict | None:
+    """This session's listener: the one with the microphone, if it has several."""
+    own = _own(listeners)
+    return _active(own) or (own[0] if own else None)
 
 
 def _ago(seconds: float) -> str:
@@ -88,17 +114,33 @@ def _ago(seconds: float) -> str:
     return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
 
 
-def _describe(listener: dict) -> str:
+def _unconfirmed(granted: dict, listeners: list[dict]) -> bool:
+    """Whether a listener reports that it cannot confirm the one the grant names."""
+    created = granted.get("created_at")
+    return created is not None and any(item.get("unconfirmed") == created for item in listeners)
+
+
+def _describe(listener: dict, listeners: list[dict]) -> str:
     now = time.time()
     status = listener.get("status", "unknown")
     detail = listener.get("detail", "")
-    head = f"ears: {status}"
+    head = "ears: " + ("waiting" if status == "standby" else status)
     if status == "listening":
         head += f' ({listener.get("mode", "live")}) on "{listener.get("device", "?")}"'
     elif status == "paused":
         head += " - microphone closed; `ears resume` reopens it"
     if detail:
         head += f" - {detail}"
+    if status == "standby":
+        granted = grant.read()
+        if grant.names(granted, listener.get("pid"), listener.get("session_id")):
+            if _unconfirmed(granted, listeners):
+                head += (
+                    " - resume requested, but the move cannot be confirmed yet "
+                    "(a `/bin/ps` lookup is failing)"
+                )
+            else:
+                head += " - first in line: resume requested"
     last_voice = float(listener.get("last_voice_at") or 0)
     lines = [
         head,
@@ -142,6 +184,11 @@ def _active(listeners: list[dict]) -> dict | None:
     return None
 
 
+def _keeping(listeners: list[dict]) -> bool:
+    """Whether a waiting listener holds ``mic.lock``, its device closed."""
+    return any(item.get("detail") == grant.KEEPING for item in listeners)
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -152,7 +199,7 @@ def cmd_status(args) -> int:
         return 0
     mine = _mine(listeners)
     if mine:
-        print(_describe(mine))
+        print(_describe(mine, listeners))
     else:
         print("ears: no listener is running for this session.")
         if not listeners:
@@ -164,25 +211,35 @@ def cmd_status(args) -> int:
     print("      " + _voiceprint_line())
     for other in listeners:
         if other is not mine:
-            print("other session -> " + _describe(other).replace("\n", "\n                 "))
+            print(
+                "other session -> "
+                + _describe(other, listeners).replace("\n", "\n                 ")
+            )
     return 0
 
 
-def _wait_for(status: str, timeout: float = 2.0) -> bool:
+def _wait_for(status: str, timeout: float = 2.0, pid: int = 0) -> bool:
+    """Until the listener holding the microphone, or listener ``pid``, says so."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        active = _active(config.listeners())
-        if active and active.get("status") == status:
+        listeners = config.listeners()
+        if pid:
+            found = next((item for item in listeners if item.get("pid") == pid), None)
+        else:
+            found = _active(listeners)
+        if found and found.get("status") == status:
             return True
         time.sleep(0.1)
     return False
 
 
 def cmd_pause(args) -> int:  # noqa: ARG001
-    if not _active(config.listeners()):
+    # Not only while one holds the microphone: between holders, or in the middle
+    # of a handover, a listener may be about to open it.
+    if all(item.get("detail") == grant.UNATTENDED for item in config.listeners()):
         print("ears: no active listener to pause.")
         return 1
-    config.write_control(paused=True)
+    grant.pause()
     confirmed = _wait_for("paused")
     print(
         "ears: paused - the microphone is closed"
@@ -192,13 +249,110 @@ def cmd_pause(args) -> int:  # noqa: ARG001
     return 0
 
 
+def _cwd(pid: int) -> str:
+    try:
+        out = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return next((line[1:] for line in out.splitlines() if line.startswith("n")), "")
+
+
+def _old_holder_message(holder: dict) -> str:
+    who = f"session {str(holder.get('session_id', '?'))[:8]}"
+    claude_pid = int(holder.get("claude_pid") or 0)
+    if claude_pid:
+        cwd = _cwd(claude_pid)
+        who += f" (Claude pid {claude_pid}" + (f", in {cwd})" if cwd else ")")
+    return (
+        f"ears: {who} holds the microphone and runs an older donna that cannot hand it over.\n"
+        "      Restart that session, or run `ears stop` in it, to let go. This session is first "
+        "in line."
+    )
+
+
+def _after_resume(pid: int, session_id: str) -> str:
+    """Wait for the microphone to reach listener ``pid``, and say what happened.
+    A later `ears resume` or `ears pause` may have taken this one's place."""
+    superseded = (
+        "ears: another session ran `ears resume` after this one, so the microphone goes "
+        "there.\n      Run it here again to take it."
+    )
+    deadline = time.monotonic() + HANDOVER_WAIT_S
+    while True:
+        status = config.read_json(config.state_path(pid)).get("status")
+        if status == "listening":
+            return "ears: listening - this session has the microphone."
+        if status is None:
+            return "ears: this session's listener stopped; check `ears status`."
+        # The grant before the switch: taking a grant unpauses, then removes it.
+        granted = grant.read()
+        if granted and not grant.names(granted, pid, session_id):
+            return superseded
+        if not granted and config.read_control()["paused"]:
+            return "ears: `ears pause` ran after this resume; the microphone stays closed."
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    listeners = config.listeners()
+    if granted and _unconfirmed(granted, listeners):
+        out = (
+            "ears: resume requested, but the move cannot be confirmed yet: a `/bin/ps` lookup "
+            "is failing.\n      The microphone does not move until it works; `ears status` shows "
+            "it, and `ears pause` withdraws the request."
+        )
+        if _keeping(listeners):
+            out += "\n      `ears stop` in the session keeping it closed lets go of it."
+        return out
+    if granted:
+        return "ears: resume requested; this session is first in line. Check `ears status`."
+    if status in ("starting", "error"):
+        return "ears: this session has the microphone; not listening yet, check `ears status`."
+    return superseded  # used up, and not by this listener
+
+
 def cmd_resume(args) -> int:  # noqa: ARG001
-    if not _active(config.listeners()):
-        print("ears: no active listener to resume.")
+    """The microphone goes to the session this runs in."""
+    listeners = config.listeners()
+    mine = _mine(listeners)
+    if not mine:
+        if not (_active(listeners) or _keeping(listeners)):
+            print("ears: no active listener to resume.")
+        else:
+            print(
+                "ears: no listener is running for this session, so it cannot take the "
+                "microphone. Run `ears resume` in the session that should hear."
+            )
         return 1
-    config.write_control(paused=False)
-    confirmed = _wait_for("listening", timeout=4.0)
-    print("ears: listening again." if confirmed else "ears: resume requested; check `ears status`.")
+    if _active([mine]):
+        grant.resume_holder()
+        confirmed = _wait_for("listening", timeout=4.0, pid=mine["pid"])
+        print(
+            "ears: listening again."
+            if confirmed
+            else "ears: resume requested; check `ears status`."
+        )
+        return 0
+    if mine.get("detail") == grant.UNATTENDED:
+        print("ears: this session is unattended; its listener never opens the microphone.")
+        return 1
+    if not grant.understands(mine):
+        print(
+            "ears: this session's listener runs an older donna that cannot take the "
+            "microphone over; restart this session first."
+        )
+        return 1
+    grant.write(mine["pid"], mine["session_id"])
+    holder = _active([item for item in listeners if item is not mine])
+    if holder and not grant.understands(holder):
+        print(_old_holder_message(holder))
+    else:
+        print(_after_resume(mine["pid"], mine["session_id"]))
     return 0
 
 
@@ -210,7 +364,7 @@ def cmd_mode(args) -> int:
         )
         print(f"ears: mode is {current}")
         return 0
-    config.write_control(mode=args.mode)
+    grant.set_control(mode=args.mode)
     cfg = config.load()
     if args.mode == "notes":
         print(
@@ -244,7 +398,7 @@ def cmd_speaker(args) -> int:
         print(f"ears: speaker check is {SPEAKER_HELP[current]}")
         print("      " + _voiceprint_line())
         return 0
-    config.write_control(speaker=args.speaker)
+    grant.set_control(speaker=args.speaker)
     print(f"ears: speaker check {SPEAKER_HELP[args.speaker]}")
     if args.speaker != "off":
         print("      " + _voiceprint_line())
@@ -316,7 +470,7 @@ def cmd_voice(args) -> int:
 
     cfg = config.load()
     if args.action == "on":
-        config.write_control(speak=True)
+        grant.set_control(speak=True)
         if str(cfg["voice_engine"]).lower() != "say":
             try:
                 voice.warm()  # so the first reply does not wait for the model
@@ -324,7 +478,7 @@ def cmd_voice(args) -> int:
                 print(f"ears: {exc}; the macOS voice will be used instead.")
         print("ears: " + _voice_line(cfg) + '. `ears say "..."` speaks.')
     elif args.action == "off":
-        config.write_control(speak=False)
+        grant.set_control(speak=False)
         voice.hush()
         print("ears: spoken replies off.")
     elif args.action == "stop":
@@ -463,29 +617,42 @@ def cmd_context(args) -> int:  # noqa: ARG001
     source = hook.get("source", "startup")
     listeners = config.listeners()
     mine = _mine(listeners)
-    other = next(
-        (
-            item
-            for item in listeners
-            if item is not mine and item.get("status") in ("listening", "paused")
-        ),
-        None,
-    )
+    other = _active([item for item in listeners if item is not mine])
     cfg = config.load()
     # At startup the listener has not yet reset the switches for this session.
     speak = bool(cfg["speak"]) if source == "startup" else _speak_setting(cfg)
-    context = (
-        protocol()
-        + (STANDBY_NOTE if other else "")
-        + f"\nSpoken replies are {'ON' if speak else 'OFF'} right now.\n"
-    )
+    paused = config.read_control()["paused"]  # outlasts the session that paused
+    kept = _keeping(listeners)
+    if kept:
+        note = KEPT_NOTE
+    elif other:
+        note = STANDBY_PAUSED_NOTE if paused else STANDBY_NOTE
+    else:
+        note = PAUSED_NOTE if paused else ""
+    context = protocol() + note + f"\nSpoken replies are {'ON' if speak else 'OFF'} right now.\n"
     out: dict = {
         "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}
     }
     if source in ("startup", "resume"):
-        if other:
+        if kept:
             out["systemMessage"] = (
-                "donna ears: standby - another Claude Code session holds the microphone"
+                "donna ears: standby - the microphone is kept closed because the session "
+                "`ears resume` named cannot be confirmed (`ears status` shows it)"
+            )
+        elif other and paused:
+            out["systemMessage"] = (
+                "donna ears: standby, and the microphone is paused - another Claude Code session "
+                "holds it, and it stays closed until `ears resume` (run here, it takes the "
+                "microphone)"
+            )
+        elif other:
+            out["systemMessage"] = (
+                "donna ears: standby - another Claude Code session holds the microphone "
+                "(`ears resume` takes it)"
+            )
+        elif paused:
+            out["systemMessage"] = (
+                "donna ears: paused - the microphone stays closed until `ears resume`"
             )
         else:
             out["systemMessage"] = (

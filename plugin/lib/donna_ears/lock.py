@@ -26,6 +26,17 @@ class FileLock:
         self._fd = fd
         return True
 
+    def acquire(self) -> None:
+        """Wait for the lock. The kernel wakes a blocked waiter the moment the
+        holder lets go, ahead of anyone who only tries now and then."""
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+
     def release(self) -> None:
         if self._fd is not None:
             try:
