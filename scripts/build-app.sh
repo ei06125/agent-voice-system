@@ -33,6 +33,9 @@ swiftc -O -o "$app/Contents/MacOS/AgentVoiceSystem" "$repo/app/main.swift"
 cp "$repo/app/Info.plist" "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
+# For the About box: builds between releases share a version number.
+commit="$(git -C "$repo" describe --always --dirty --exclude '*' 2>/dev/null || true)"
+plutil -insert DonnaCommit -string "${commit:-unknown}" "$app/Contents/Info.plist"
 [ -z "$bundle_id" ] || plutil -replace CFBundleIdentifier -string "$bundle_id" "$app/Contents/Info.plist"
 rsync -a --exclude __pycache__ "$repo/plugin" "$app/Contents/Resources/"
 SIGN_ENTITLEMENTS="$repo/app/entitlements.plist" "$repo/scripts/sign-app.sh" sign "$app" >&2

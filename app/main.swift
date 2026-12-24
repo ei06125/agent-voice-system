@@ -242,6 +242,86 @@ final class Session {
 var askingForMicrophone = false
 
 // ---------------------------------------------------------------------------
+/// Read one of the JSON files the listeners and commands share.
+/// - Parameter path: The file.
+/// - Returns: Its object, empty when it is missing or unreadable.
+func readObject(_ path: String) -> [String: Any] {
+    guard let data = FileManager.default.contents(atPath: path) else { return [:] }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+}
+
+// ---------------------------------------------------------------------------
+/// Whether the user switched the microphone off, here or with `ears pause`.
+/// - Returns: True while no listener may open it.
+func microphoneIsOff() -> Bool {
+    readObject(runDirectory + "/control.json")["paused"] as? Bool ?? false
+}
+
+// ---------------------------------------------------------------------------
+/// The folder a process works in.
+/// - Parameter pid: The process.
+/// - Returns: The folder's name, or nil when it cannot be told.
+func folderName(of pid: pid_t) -> String? {
+    var info = proc_vnodepathinfo()
+    let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+    let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) {
+        String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+    }
+    return path.isEmpty ? nil : (path as NSString).lastPathComponent
+}
+
+/// A running listener, as its state file describes it.
+struct ListenerState {
+    let status: String
+    let device: String
+    let session: String
+    let agentPid: pid_t
+
+    /// Whether it has the microphone open.
+    var isListening: Bool { status == "listening" }
+
+    /// Whether it holds the microphone, open or not. The others wait for it.
+    var hasMicrophone: Bool { ["listening", "paused", "starting", "error"].contains(status) }
+
+    /// The agent and session it hears for, such as "claude:41e17442 in EARs".
+    /// Claude Code is the only agent that starts listeners.
+    var owner: String {
+        let name = "claude:" + session.prefix(8)
+        return folderName(of: agentPid).map { "\(name) in \($0)" } ?? name
+    }
+
+    /// One line for the menu.
+    var summary: String {
+        switch status {
+        case "listening": return "\(owner): listening on \(device)"
+        case "paused": return "\(owner): has the microphone, off"
+        case "starting": return "\(owner): starting"
+        case "error": return "\(owner): has the microphone, not working"
+        default: return "\(owner): waiting"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+/// The listeners that are running, the one with the microphone first.
+/// - Returns: Their states; empty when there are none.
+func runningListeners() -> [ListenerState] {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: runDirectory)) ?? []
+    let states = names.sorted().compactMap { name -> ListenerState? in
+        guard name.hasPrefix("listener-"), name.hasSuffix(".json") else { return nil }
+        let state = readObject(runDirectory + "/" + name)
+        guard let pid = state["pid"] as? Int32, kill(pid, 0) == 0 else { return nil }
+        return ListenerState(
+            status: state["status"] as? String ?? "",
+            device: state["device"] as? String ?? "the microphone",
+            session: state["session_id"] as? String ?? "?",
+            agentPid: state["claude_pid"] as? Int32 ?? 0)
+    }
+    return states.filter(\.hasMicrophone) + states.filter { !$0.hasMicrophone }
+}
+
+// ---------------------------------------------------------------------------
 /// Show the system's microphone prompt.
 /// - Parameter completion: Called on the main queue with the answer.
 func requestMicrophone(_ completion: @escaping (Bool) -> Void) {
@@ -265,6 +345,8 @@ final class Host: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var served = false  // whether any session ever connected
     private var stays = false  // whether to run on with nobody connected
     private var statusItem: NSStatusItem?
+    private var shownSymbol = ""
+    private var switching = false  // a click on the switch is being carried out
 
     // -----------------------------------------------------------------------
     /// Take the lock, open the socket and start watching for idleness.
@@ -298,7 +380,10 @@ final class Host: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 requestMicrophone { _ in self.idleSince = Date() }
             }
         }
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in self.checkIdle() }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            self.checkIdle()
+            self.showState()
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -386,13 +471,84 @@ final class Host: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stays = true
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "ear", accessibilityDescription: appName)
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
         item.menu = menu
         statusItem = item
+        shownSymbol = ""
+        showState()
         note("staying: opened by the user")
+    }
+
+    // -----------------------------------------------------------------------
+    /// Make the icon tell whether the microphone is off. It stays an ear until
+    /// the microphone is really closed.
+    private func showState() {
+        guard let button = statusItem?.button else { return }
+        let off = microphoneIsOff() && !runningListeners().contains(where: \.isListening)
+        let symbol = off ? "mic.slash" : "ear"
+        guard symbol != shownSymbol else { return }
+        shownSymbol = symbol
+        button.image = NSImage(
+            systemSymbolName: symbol,
+            accessibilityDescription: "\(appName), microphone \(off ? "off" : "on")")
+    }
+
+    // -----------------------------------------------------------------------
+    /// Turn the microphone off, or on for whichever session holds it.
+    @objc private func toggleMicrophone() {
+        guard !switching else { return }
+        let state = microphoneIsOff() ? "on" : "off"
+        let command = Process()
+        command.executableURL = URL(
+            fileURLWithPath: Bundle.main.resourcePath! + "/plugin/bin/ears")
+        command.arguments = ["mic", state]
+        command.environment = [
+            "HOME": NSHomeDirectory(), "DONNA_HOME": home, "LANG": "en_US.UTF-8",
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        ]
+        command.standardInput = FileHandle.nullDevice
+        command.standardOutput = FileHandle.nullDevice
+        command.standardError = FileHandle.nullDevice
+        command.terminationHandler = { ended in
+            DispatchQueue.main.async { self.switched(state, ended.terminationStatus) }
+        }
+        switching = true
+        do {
+            try command.run()
+        } catch {
+            switched(state, -1)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    /// The switch was carried out, or was not: then the user must know.
+    /// - Parameters:
+    ///   - state: What was asked for, "on" or "off".
+    ///   - status: The command's exit status.
+    private func switched(_ state: String, _ status: Int32) {
+        switching = false
+        note("microphone \(state) from the menu: status \(status)")
+        showState()
+        guard status != 0 else { return }
+        // Not from inside this main-queue block: the queue would deliver
+        // nothing, the sessions' events included, until the alert is closed.
+        perform(#selector(reportFailure(_:)), with: state, afterDelay: 0)
+    }
+
+    // -----------------------------------------------------------------------
+    /// Say that the microphone could not be switched.
+    /// - Parameter state: What was asked for, "on" or "off".
+    @objc private func reportFailure(_ state: String) {
+        let alert = NSAlert()
+        alert.messageText = "The microphone could not be turned \(state)."
+        alert.informativeText = state == "off"
+            ? "It may still be listening. Quit the Claude Code sessions that use it to be sure."
+            : "Run `ears status` in a Claude Code session to see why."
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     // -----------------------------------------------------------------------
@@ -404,16 +560,43 @@ final class Host: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let summary = count == 0 ? "no sessions" : count == 1 ? "1 session" : "\(count) sessions"
         menu.addItem(withTitle: "\(appName): \(summary)", action: nil, keyEquivalent: "")
             .isEnabled = false
+        let off = microphoneIsOff()
+        for listener in runningListeners() {
+            menu.addItem(withTitle: listener.summary, action: nil, keyEquivalent: "")
+                .isEnabled = false
+        }
+        menu.addItem(.separator())
+        let microphone = menu.addItem(
+            withTitle: off ? "Turn Microphone On" : "Turn Microphone Off",
+            action: #selector(toggleMicrophone), keyEquivalent: "")
+        microphone.target = self
+        microphone.isEnabled = !switching
         menu.addItem(.separator())
         let login = menu.addItem(
             withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(.separator())
+        menu.addItem(
+            withTitle: "About \(appName)", action: #selector(showAbout), keyEquivalent: ""
+        ).target = self
         // A connected session would open the app again at once.
         let quit = menu.addItem(
             withTitle: count == 0 ? "Quit \(appName)" : "Quit When Sessions End",
             action: #selector(leave), keyEquivalent: "")
         quit.target = self
+    }
+
+    // -----------------------------------------------------------------------
+    /// Show the version, and the commit the app was built from.
+    @objc private func showAbout() {
+        let info = Bundle.main.infoDictionary ?? [:]
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: appName,
+            .applicationVersion: info["CFBundleShortVersionString"] as? String ?? "",
+            .version: info["DonnaCommit"] as? String ?? "",
+        ])
     }
 
     // -----------------------------------------------------------------------

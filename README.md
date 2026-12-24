@@ -180,9 +180,12 @@ after a minute with nobody connected. `~/.donna/app-path` is what tells
 does for `ears listen --input-file ...`.
 
 Opened from Finder, Spotlight or Login Items, the app stays running instead,
-with an ear in the menu bar. Its menu shows how many sessions are connected, has
-an **Open at Login** switch, and quits the app. The microphone still opens only
-for a session.
+with an ear in the menu bar. Its menu lists the connected sessions, such as
+`claude:41e17442 in EARs`, and says which one has the microphone, turns the
+microphone off and on, has an **Open at Login** switch, shows the version, and
+quits the app. Off closes the microphone for every session, as `ears pause`
+does, and the icon becomes a crossed-out microphone; on opens it again for the
+session that had it. The microphone still opens only for a session.
 
 The app is signed with a self-signed certificate made on this Mac
 (`scripts/sign-app.sh`), so an upgrade keeps the permission. Other Macs will not
@@ -220,6 +223,7 @@ with it on.
 | --- | --- |
 | `ears status` | what the listener is doing |
 | `ears pause` | close the microphone; it stays closed, whoever holds it next, until `ears resume` |
+| `ears mic off`, `ears mic on` | what the app's menu runs: the same switch, without moving the microphone to another session |
 | `ears resume` | open the microphone for the session this runs in, taking it from another session if need be |
 | `ears mode notes` | one digest a minute instead of a push at every pause (meetings, calls) |
 | `ears mode live` | back to conversation |
