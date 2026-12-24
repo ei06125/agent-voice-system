@@ -127,6 +127,8 @@ def _describe(listener: dict, listeners: list[dict]) -> str:
     head = "ears: " + ("waiting" if status == "standby" else status)
     if status == "listening":
         head += f' ({listener.get("mode", "live")}) on "{listener.get("device", "?")}"'
+        if listener.get("muted"):
+            head += " - MUTED with the AirPods; press again, or run `ears mic on`"
     elif status == "paused":
         head += " - microphone closed; `ears resume` reopens it"
     if detail:
@@ -375,7 +377,7 @@ def cmd_mic(args) -> int:
             time.sleep(0.1)
         print("ears: the microphone is off.")
         return 0
-    grant.set_control(paused=False)
+    grant.set_control(paused=False, unmute_at=time.time())
     if not _active(config.listeners()):
         print("ears: the microphone is on; it opens when a session starts listening.")
         return 0

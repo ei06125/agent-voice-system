@@ -293,6 +293,7 @@ switches the setting off.
 | `device` | *(empty)* | Follow the macOS default input, including when it changes. Otherwise name fragments in order of preference |
 | `indicator` | `on` | The on-screen "Mic on" pill (macOS). `on` shows it and reports when it cannot; `require` keeps the microphone closed unless it is showing; `off` disables it |
 | `indicator_title` | `DraftEARs` | Name on the pill, which reads "<title> · mic on" |
+| `mute_gesture` | `true` | A press on the AirPods stem mutes and unmutes. `false` leaves the press to other apps |
 | `language` | `auto` | Whisper language code, or detect per utterance |
 | `model` | `large-v3-turbo` | A whisper.cpp model name, or a path to a ggml file |
 | `prompt` | *(empty)* | Vocabulary hint for Whisper (names, jargon) |
@@ -339,6 +340,13 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   `"indicator": "require"` the microphone stays closed instead. It is compiled
   on first use and needs the Xcode command line tools (`ears doctor` checks).
   Drag it anywhere; it remembers.
+- A press on the stem of AirPods (or the mute button of some Beats headphones)
+  mutes, and the next one unmutes. macOS delivers the press only to an app that
+  is recording, so a mute leaves the microphone open: what it hears is dropped
+  before speech detection, and is not transcribed or stored. The pill turns grey
+  and says "muted". `ears pause` and the app's menu close the microphone for
+  real. A mute stays when the input changes to another device; the app's menu,
+  `ears mic on` and `ears resume` undo it too. It needs macOS 14.
 - One session holds the microphone at a time. The others wait in line: they
   load no speech model and open nothing. Headless runs (`claude -p`) never
   listen.

@@ -33,6 +33,7 @@ DEFAULTS: dict[str, object] = {
     # unless it is showing; "off" disables it.
     "indicator": "on",
     "indicator_title": "DraftEARs",  # the pill reads "<title> · mic on"
+    "mute_gesture": True,  # a press on the AirPods stem mutes (macOS)
     "whisper_threads": 4,
     # --- voice activity detection ---
     "vad_threshold": 0.5,
@@ -244,6 +245,13 @@ def read_control() -> dict:
         "speak": speak if isinstance(speak, bool) else None,
         "speaker": speaker if speaker in SPEAKER_MODES else None,
     }
+
+
+# ----------------------------------------------------------------------------
+def unmute_asked_at() -> float:
+    """Return when a command last asked to undo a mute press; 0 if none did."""
+    value = read_json(control_path()).get("unmute_at")
+    return float(value) if isinstance(value, (int, float)) else 0.0
 
 
 def write_control(**changes: object) -> dict:

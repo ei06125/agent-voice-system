@@ -32,6 +32,7 @@ from . import audio, config, events, grant, indicator, owner, ownercheck, stt, t
 from .batcher import Batcher, Utterance
 from .keyphrase import KeyPhrase
 from .lock import FileLock
+from .mute import MuteSwitch
 from .segmenter import FRAME_SAMPLES, SAMPLE_RATE, Segmenter
 
 # Exit status for "do not restart me": the launcher's supervisor loop respawns
@@ -166,6 +167,10 @@ class Listener:
         self.wake = KeyPhrase(cfg, log, self.error_once, out.notice)
         # The on-screen pill; made in _serve, and only for a real microphone.
         self.indicator: indicator.Indicator | None = None
+        # The mute press. Muted, the microphone is open and its audio dropped.
+        self.mute = MuteSwitch(bool(cfg["mute_gesture"]), log)
+        self.muted = False
+        self._muted_at = 0.0
 
     # ------------------------------------------------------------------ state
 
@@ -198,6 +203,7 @@ class Listener:
                 speaker=dict(self.owner.counts, dropped=self.speaker_dropped),
                 last_voice_at=self.last_voice_wall,
                 whisper_pid=self.server.pid if self.server else 0,
+                muted=self.muted,
                 indicator=self.indicator.status() if self.indicator else "off",
             )
             try:
@@ -533,6 +539,7 @@ class Listener:
             speaker=str(self.cfg["speaker"]),
         )
         if granted:
+            self._unmute()  # `ears resume` always means: hear me
             self.log.info("grant: `ears resume` gave this session the microphone")
         self._handing_over = False
         self._reopen.clear()
@@ -680,6 +687,10 @@ class Listener:
                     self._submit(segmenter.flush(time.time()))
                     self._handing_over = True
                     break
+                if self.muted and (verdict == "mine" or config.unmute_asked_at() >= self._muted_at):
+                    self._unmute()
+                    segmenter.reset()
+                    self.vad.reset_states()
                 control = config.read_control()
                 self._apply_control(control)
                 if control["paused"] != paused:
@@ -690,6 +701,7 @@ class Listener:
                         self._submit(segmenter.flush(time.time()))
                         source.close()
                         opened = False
+                        self._unmute()  # closed now; opening it again is asked for
                         kept = False  # the state now says paused, not kept
                         self.write_state("paused")
 
@@ -756,6 +768,8 @@ class Listener:
                 failures = 0
                 opened = True
                 self._on_open(source.name)
+                if source.is_microphone:
+                    self.mute.start()
                 segmenter.reset()
                 self.vad.reset_states()
                 last_frame = time.monotonic()
@@ -779,6 +793,20 @@ class Listener:
                 self._tick(segmenter.in_speech, now - last_voice)
                 continue
             last_frame = now
+
+            if source.is_microphone:
+                wanted = self.mute.poll()
+                if wanted and not self.muted:
+                    self._submit(segmenter.flush(time.time()))  # said before the press
+                    self._mute()
+                elif self.muted and not wanted:
+                    self._unmute()
+                    segmenter.reset()
+                    self.vad.reset_states()
+                if self.muted:
+                    silent_since = None
+                    self._tick(False, now - last_voice)
+                    continue
 
             if source.is_microphone and not warned_silent:
                 if float(abs(frame).max()) == 0.0:
@@ -849,6 +877,30 @@ class Listener:
             self._stt_queue.join()
             self._flush()
         return 0
+
+    # ------------------------------------------------------------------------
+    def _mute(self) -> None:
+        """Drop what the microphone hears from here on, then say so on screen."""
+        self.muted = True
+        self._muted_at = time.time()
+        self._epoch += 1
+        self.log.info("muted by the headphones")
+        if self.indicator:
+            self.indicator.set_muted(True)
+        self.write_state()
+
+    # ------------------------------------------------------------------------
+    def _unmute(self) -> None:
+        """Undo a mute, whoever asked. The pill changes before anything is heard."""
+        if not self.muted:
+            return
+        self.mute.clear()
+        if self.indicator:
+            self.indicator.set_muted(False)
+        self.muted = False
+        self._epoch += 1
+        self.log.info("unmuted")
+        self.write_state()
 
     def _probe_default(self, current: str) -> None:
         try:

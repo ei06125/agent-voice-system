@@ -277,6 +277,7 @@ struct ListenerState {
     let device: String
     let session: String
     let agentPid: pid_t
+    let isMuted: Bool  // with the headphones: open, and what it hears is dropped
 
     /// Whether it has the microphone open.
     var isListening: Bool { status == "listening" }
@@ -294,6 +295,7 @@ struct ListenerState {
     /// One line for the menu.
     var summary: String {
         switch status {
+        case "listening" where isMuted: return "\(owner): muted, \(device)"
         case "listening": return "\(owner): listening on \(device)"
         case "paused": return "\(owner): has the microphone, off"
         case "starting": return "\(owner): starting"
@@ -316,7 +318,8 @@ func runningListeners() -> [ListenerState] {
             status: state["status"] as? String ?? "",
             device: state["device"] as? String ?? "the microphone",
             session: state["session_id"] as? String ?? "?",
-            agentPid: state["claude_pid"] as? Int32 ?? 0)
+            agentPid: state["claude_pid"] as? Int32 ?? 0,
+            isMuted: state["muted"] as? Bool ?? false)
     }
     return states.filter(\.hasMicrophone) + states.filter { !$0.hasMicrophone }
 }
@@ -486,20 +489,34 @@ final class Host: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// the microphone is really closed.
     private func showState() {
         guard let button = statusItem?.button else { return }
-        let off = microphoneIsOff() && !runningListeners().contains(where: \.isListening)
-        let symbol = off ? "mic.slash" : "ear"
+        let open = runningListeners().first(where: \.isListening)
+        let (symbol, state) =
+            open?.isMuted == true ? ("mic.badge.xmark", "muted")
+            : open == nil && microphoneIsOff() ? ("mic.slash", "off") : ("ear", "on")
         guard symbol != shownSymbol else { return }
         shownSymbol = symbol
         button.image = NSImage(
             systemSymbolName: symbol,
-            accessibilityDescription: "\(appName), microphone \(off ? "off" : "on")")
+            accessibilityDescription: "\(appName), microphone \(state)")
     }
 
     // -----------------------------------------------------------------------
     /// Turn the microphone off, or on for whichever session holds it.
     @objc private func toggleMicrophone() {
+        switchMicrophone(microphoneIsOff() ? "on" : "off")
+    }
+
+    // -----------------------------------------------------------------------
+    /// Undo a mute made with the headphones.
+    @objc private func unmute() {
+        switchMicrophone("on")
+    }
+
+    // -----------------------------------------------------------------------
+    /// Run the bundled `ears mic`.
+    /// - Parameter state: "on" or "off".
+    private func switchMicrophone(_ state: String) {
         guard !switching else { return }
-        let state = microphoneIsOff() ? "on" : "off"
         let command = Process()
         command.executableURL = URL(
             fileURLWithPath: Bundle.main.resourcePath! + "/plugin/bin/ears")
@@ -561,11 +578,17 @@ final class Host: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "\(appName): \(summary)", action: nil, keyEquivalent: "")
             .isEnabled = false
         let off = microphoneIsOff()
-        for listener in runningListeners() {
+        let listeners = runningListeners()
+        for listener in listeners {
             menu.addItem(withTitle: listener.summary, action: nil, keyEquivalent: "")
                 .isEnabled = false
         }
         menu.addItem(.separator())
+        if listeners.contains(where: { $0.isListening && $0.isMuted }) {
+            let undo = menu.addItem(withTitle: "Unmute", action: #selector(unmute), keyEquivalent: "")
+            undo.target = self
+            undo.isEnabled = !switching
+        }
         let microphone = menu.addItem(
             withTitle: off ? "Turn Microphone On" : "Turn Microphone Off",
             action: #selector(toggleMicrophone), keyEquivalent: "")
