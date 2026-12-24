@@ -164,6 +164,8 @@ def _describe(listener: dict, listeners: list[dict]) -> str:
         lines.append(f"      on-screen indicator NOT SHOWN - {shown[8:]}")
     elif status == "listening" and shown == "shown":
         lines.append("      on-screen indicator shown")
+    if listener.get("app_pid"):
+        lines.append(f"      running in the app, pid {listener['app_pid']}")
     speaker_mode = listener.get("speaker_mode")
     if speaker_mode and speaker_mode != "off":
         counts = listener.get("speaker") or {}

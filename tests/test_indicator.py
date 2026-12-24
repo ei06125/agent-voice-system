@@ -22,7 +22,7 @@ from donna_ears import audio, config, indicator, listen
 
 LOG = logging.getLogger("indicator-test")
 LOG.addHandler(logging.NullHandler())
-ON = "on\tAgent Voice System · mic on"
+ON = "on\tDraftEARs · mic on"
 
 
 class FakeWidget:

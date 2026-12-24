@@ -40,6 +40,18 @@ command_name="${1:-}"
 
 case "$command_name" in
   listen)
+    # With the app installed, the listener runs in the app, under the app's own
+    # microphone permission; this process only carries its events. The app sets
+    # DONNA_APP_PID when it runs this same command. Any option (a recording to
+    # play, say) means a run by hand: that stays here.
+    if [ $# -eq 1 ] && [ -z "${DONNA_APP_PID:-}" ] && [ -s "${DONNA_HOME:-$HOME/.donna}/app-path" ]; then
+      PY="$(find_python)"
+      if [ -z "$PY" ]; then
+        echo "[ears error] python3 is not installed, so the voice app cannot be reached."
+        exit 75
+      fi
+      exec "$PY" "$ROOT/lib/app_client.py"
+    fi
     UV="$(find_uv)"
     if [ -z "$UV" ]; then
       # stdout is the event stream: this line reaches the model.

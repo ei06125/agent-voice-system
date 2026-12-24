@@ -119,6 +119,8 @@ class Listener:
         self._signalled: int | None = None
         self._done = threading.Event()
         self.owner_pid = int(os.environ.get("CLAUDE_PID") or 0) or os.getppid()
+        # The app this listener runs in, when it runs in one: it must not outlive it.
+        self.app_pid = int(os.environ.get("DONNA_APP_PID") or 0)
         self.session_id = os.environ.get("CLAUDE_CODE_SESSION_ID") or f"manual-{os.getpid()}"
         self.started_at = time.time()
         self.process_start = config.process_start(os.getpid())
@@ -179,6 +181,7 @@ class Listener:
                 process_start=self.process_start,
                 unconfirmed=self._unconfirmed,
                 claude_pid=self.owner_pid,
+                app_pid=self.app_pid,
                 session_id=self.session_id,
                 started_at=self.started_at,
                 updated_at=time.time(),
@@ -248,6 +251,9 @@ class Listener:
                 self.stop.set()
             elif not config.pid_alive(self.owner_pid):
                 self.log.info("owner pid %s is gone: stopping", self.owner_pid)
+                self.stop.set()
+            elif self.app_pid and not config.pid_alive(self.app_pid):
+                self.log.info("app pid %s is gone: stopping", self.app_pid)
                 self.stop.set()
             elif self.out.broken:
                 self.log.info("stdout closed: stopping")
@@ -779,11 +785,15 @@ class Listener:
                     silent_since = silent_since or now
                     if now - silent_since > 6.0:
                         warned_silent = True
-                        app = os.environ.get("TERM_PROGRAM") or "your terminal app"
+                        app = (
+                            "DraftEARs"
+                            if self.app_pid
+                            else os.environ.get("TERM_PROGRAM") or "your terminal app"
+                        )
                         self.error_once(
                             "silent",
                             f"the microphone ({source.name}) is delivering pure digital silence. "
-                            "On macOS that usually means the terminal has no microphone "
+                            "On macOS that usually means the app has no microphone "
                             "permission: System Settings > Privacy & Security > Microphone, "
                             f"enable {app}, then restart the session.",
                         )
