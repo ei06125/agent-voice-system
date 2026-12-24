@@ -24,7 +24,6 @@ import os
 import queue
 import signal
 import subprocess
-import sys
 import threading
 import time
 
@@ -1105,14 +1104,10 @@ def main(args) -> int:
     config.ensure_dirs()
     cfg = config.load()
     log = make_logger()
-    out = events.EventWriter(sys.stdout)
+    out = events.EventWriter(events.claim_stdout(log))
     code = Listener(cfg, args, out, log).run()
     # Leave without running interpreter finalisers. Everything worth keeping is
     # already on disk, and an audio library's exit handler that hangs would
     # keep this process, and the microphone indicator, alive.
     logging.shutdown()
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
     os._exit(code)
