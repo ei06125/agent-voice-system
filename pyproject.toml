@@ -9,6 +9,7 @@ requires-python = ">=3.11,<3.15"
 dependencies = [
     "numpy>=1.26",
     "onnxruntime>=1.18",
+    "pyobjc-framework-AVFoundation>=11 ; sys_platform == 'darwin'",
     "silero-vad-notorch>=6.2",
     "sounddevice>=0.5",
 ]

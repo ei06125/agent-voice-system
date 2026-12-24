@@ -127,6 +127,8 @@ def _describe(listener: dict, listeners: list[dict]) -> str:
     head = "ears: " + ("waiting" if status == "standby" else status)
     if status == "listening":
         head += f' ({listener.get("mode", "live")}) on "{listener.get("device", "?")}"'
+        if listener.get("muted"):
+            head += " - MUTED with the AirPods; press again, or run `ears mic on`"
     elif status == "paused":
         head += " - microphone closed; `ears resume` reopens it"
     if detail:
@@ -164,6 +166,8 @@ def _describe(listener: dict, listeners: list[dict]) -> str:
         lines.append(f"      on-screen indicator NOT SHOWN - {shown[8:]}")
     elif status == "listening" and shown == "shown":
         lines.append("      on-screen indicator shown")
+    if listener.get("app_pid"):
+        lines.append(f"      running in the app, pid {listener['app_pid']}")
     speaker_mode = listener.get("speaker_mode")
     if speaker_mode and speaker_mode != "off":
         counts = listener.get("speaker") or {}
@@ -356,6 +360,35 @@ def cmd_resume(args) -> int:  # noqa: ARG001
     return 0
 
 
+# ----------------------------------------------------------------------------
+def cmd_mic(args) -> int:
+    """The app's switch: close the microphone, or open it for whichever session holds it.
+
+    Unlike `ears resume` it runs outside any session, so it never moves the
+    microphone. Returns 1 when the listener has not confirmed the change.
+    """
+    if args.state == "off":
+        grant.pause()
+        deadline = time.monotonic() + 4.0
+        while any(item.get("status") == "listening" for item in config.listeners()):
+            if time.monotonic() >= deadline:
+                print("ears: the microphone is not confirmed closed; check `ears status`.")
+                return 1
+            time.sleep(0.1)
+        print("ears: the microphone is off.")
+        return 0
+    grant.set_control(paused=False, unmute_at=time.time())
+    if not _active(config.listeners()):
+        print("ears: the microphone is on; it opens when a session starts listening.")
+        return 0
+    if _wait_for("listening", timeout=4.0):
+        print("ears: the microphone is on.")
+        return 0
+    print("ears: the microphone is not open yet; check `ears status`.")
+    return 1
+
+
+# ----------------------------------------------------------------------------
 def cmd_mode(args) -> int:
     active = _active(config.listeners())
     if not args.mode:
@@ -866,6 +899,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("resume", help="open the microphone again")
     p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("mic", help="on, off: the app's switch, for whichever session listens")
+    p.add_argument("state", choices=("on", "off"))
+    p.set_defaults(func=cmd_mic)
 
     p = sub.add_parser("mode", help="live: push at each pause; notes: one digest per minute")
     p.add_argument("mode", nargs="?", choices=config.MODES)

@@ -358,10 +358,10 @@ def pause() -> None:
 
 
 def resume_holder() -> None:
-    """`ears resume` in the holder's own session."""
+    """`ears resume` in the holder's own session. It undoes a mute press too."""
     with _locked():
         _remove()
-        config.write_control(paused=False)
+        config.write_control(paused=False, unmute_at=time.time())
 
 
 def cancel(pid: int | None = None) -> None:

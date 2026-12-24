@@ -85,14 +85,43 @@ same job with no flags.
 
 ## Install
 
-Requirements: macOS on Apple silicon, [whisper.cpp](https://github.com/ggerganov/whisper.cpp)
-and [uv](https://docs.astral.sh/uv/).
+### System requirements
+
+| | Needed | For |
+| --- | --- | --- |
+| Mac | Apple silicon, macOS 14 or later | The prebuilt onnxruntime and PyTorch packages |
+| Claude Code | A version with plugin monitors; developed on 2.1.322, in use on 2.1.358 | Delivering what is heard |
+| [whisper.cpp](https://github.com/ggerganov/whisper.cpp) | `whisper-server` on `PATH` | Transcription |
+| [uv](https://docs.astral.sh/uv/) | On `PATH` | Python and every Python package, in environments of their own |
+| Xcode command line tools | `swiftc`, `git`, `python3` | Building the app and the on-screen pill; the light `ears` commands |
+| Login keychain | Unlocked while installing | The certificate that signs the app |
+| Microphone permission | For **DraftEARs**, asked for once | Listening |
+| Disk | About 3 GB | See below |
+| Network | First use only | Downloads from PyPI, GitHub and Hugging Face |
 
 ```sh
+xcode-select --install
 brew install whisper-cpp uv
 ```
 
-Install a release into your user account (every project):
+No other Python need be installed: uv provides it (3.11 to 3.14 for the listener,
+3.11 or 3.12 for the voice, which is as far as Kokoro goes). Disk use, all of it
+filled on first use:
+
+| What | Size |
+| --- | --- |
+| Speech model, `~/.donna/models` | 1.6 GB |
+| Listener environment | 0.2 GB |
+| Voice environment (PyTorch 2.16 or later, Kokoro), only for spoken replies | 1 GB |
+| Kokoro model, only for spoken replies | 0.3 GB |
+
+Optional: `ffmpeg`, to feed the listener recordings that are not 16 kHz mono WAV.
+Working on the code also needs `gitleaks`, which the pre-commit hook runs, and
+`ffmpeg` for the end-to-end tests: `brew install gitleaks ffmpeg`.
+
+### Install a release
+
+Into your user account (every project):
 
 ```sh
 scripts/install.sh        # installs the tag that matches this checkout
@@ -117,6 +146,7 @@ it. It does this through a one-plugin marketplace it writes to
 | --- | --- |
 | Upgrade or move to another tag | `scripts/install.sh --ref v1.0.1` |
 | Install from a remote instead of this checkout | `scripts/install.sh --source git@github.com:you/DONNA.git --ref v1.0.0` |
+| Build and install only the app, from this checkout as it is | `scripts/install.sh --app-only` |
 | Remove it | `scripts/install.sh --uninstall` (transcripts, settings and models stay in `~/.donna`) |
 
 Installed at user scope, donna opens the microphone in **every interactive
@@ -131,8 +161,35 @@ claude --plugin-dir /path/to/DONNA/plugin
 Start a new session after installing: monitors are armed at session start.
 
 The first session downloads the speech model (1.6 GB) into `~/.donna/models`.
-macOS grants the microphone per terminal application, so the first run also
-asks for that. `ears doctor` checks all of it.
+`ears doctor` checks the installation.
+
+### The app
+
+The installer also builds **DraftEARs** and puts it in `/Applications`.
+macOS grants the microphone to the app responsible for a process, so a listener
+started from a terminal uses the terminal's permission. The app is started on
+its own, runs the listeners, and holds the permission itself: it is listed under
+its own name in System Settings > Privacy & Security > Microphone, and no
+terminal needs access.
+
+`ears listen` in a session connects to the app (`~/.donna/ears/run/app.sock`),
+opening it if needed, and the app runs one listener per connection. When the
+session, the connection or the app ends, the listener ends too, and the app exits
+after a minute with nobody connected. `~/.donna/app-path` is what tells
+`ears listen` to use the app; without it the listener runs in the terminal, as it
+does for `ears listen --input-file ...`.
+
+Opened from Finder, Spotlight or Login Items, the app stays running instead,
+with an ear in the menu bar. Its menu lists the connected sessions, such as
+`claude:41e17442 in EARs`, and says which one has the microphone, turns the
+microphone off and on, has an **Open at Login** switch, shows the version, and
+quits the app. Off closes the microphone for every session, as `ears pause`
+does, and the icon becomes a crossed-out microphone; on opens it again for the
+session that had it. The microphone still opens only for a session.
+
+The app is signed with a self-signed certificate made on this Mac
+(`scripts/sign-app.sh`), so an upgrade keeps the permission. Other Macs will not
+trust it. `~/.donna/ears/app.log` records starts and stops, never what was said.
 
 Claude runs `ears` through its Bash tool. To keep spoken replies from waiting
 on a permission prompt, allow it once in your settings:
@@ -166,6 +223,7 @@ with it on.
 | --- | --- |
 | `ears status` | what the listener is doing |
 | `ears pause` | close the microphone; it stays closed, whoever holds it next, until `ears resume` |
+| `ears mic off`, `ears mic on` | what the app's menu runs: the same switch, without moving the microphone to another session |
 | `ears resume` | open the microphone for the session this runs in, taking it from another session if need be |
 | `ears mode notes` | one digest a minute instead of a push at every pause (meetings, calls) |
 | `ears mode live` | back to conversation |
@@ -234,7 +292,8 @@ switches the setting off.
 | --- | --- | --- |
 | `device` | *(empty)* | Follow the macOS default input, including when it changes. Otherwise name fragments in order of preference |
 | `indicator` | `on` | The on-screen "Mic on" pill (macOS). `on` shows it and reports when it cannot; `require` keeps the microphone closed unless it is showing; `off` disables it |
-| `indicator_title` | `Agent Voice System` | Name on the pill, which reads "<title> · mic on" |
+| `indicator_title` | `DraftEARs` | Name on the pill, which reads "<title> · mic on" |
+| `mute_gesture` | `true` | A press on the AirPods stem mutes and unmutes. `false` leaves the press to other apps |
 | `language` | `auto` | Whisper language code, or detect per utterance |
 | `model` | `large-v3-turbo` | A whisper.cpp model name, or a path to a ggml file |
 | `prompt` | *(empty)* | Vocabulary hint for Whisper (names, jargon) |
@@ -272,7 +331,7 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   listener cannot outlive its session: it stops on SIGTERM, when the Claude Code
   process disappears, when its output pipe closes, and five seconds after being
   asked to stop no matter what.
-- On macOS a pill reading "Agent Voice System · mic on" floats above every
+- On macOS a pill reading "DraftEARs · mic on" floats above every
   window, on every Space, for as long as the microphone is open. It goes up
   before the device is opened and comes down when it is closed (`ears pause`
   included). It is a separate small program held by a pipe from the listener,
@@ -281,6 +340,13 @@ Japanese and Chinese Kokoro voices need extra packages that are not installed.
   `"indicator": "require"` the microphone stays closed instead. It is compiled
   on first use and needs the Xcode command line tools (`ears doctor` checks).
   Drag it anywhere; it remembers.
+- A press on the stem of AirPods (or the mute button of some Beats headphones)
+  mutes, and the next one unmutes. macOS delivers the press only to an app that
+  is recording, so a mute leaves the microphone open: what it hears is dropped
+  before speech detection, and is not transcribed or stored. The pill turns grey
+  and says "muted". `ears pause` and the app's menu close the microphone for
+  real. A mute stays when the input changes to another device; the app's menu,
+  `ears mic on` and `ears resume` undo it too. It needs macOS 14.
 - One session holds the microphone at a time. The others wait in line: they
   load no speech model and open nothing. Headless runs (`claude -p`) never
   listen.

@@ -99,6 +99,34 @@ def test_pause_and_resume_need_a_listener(capsys, no_claude):
     assert config.read_control()["paused"] is False
 
 
+# ----------------------------------------------------------------------------
+def test_mic_off_and_on_need_no_session(capsys, no_claude):
+    assert run(capsys, "mic", "off") == (0, "ears: the microphone is off.\n")
+    assert config.read_control()["paused"] is True
+    code, out = run(capsys, "mic", "on")
+    assert code == 0 and "when a session starts" in out
+    assert config.read_control()["paused"] is False
+
+
+# ----------------------------------------------------------------------------
+def test_mic_off_is_not_claimed_while_a_listener_still_listens(capsys, no_claude, monkeypatch):
+    fake_listener(os.getpid(), status="listening")
+    clock = iter(range(0, 1000, 3))
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+    code, out = run(capsys, "mic", "off")
+    assert code == 1 and "not confirmed" in out
+    assert config.read_control()["paused"] is True
+
+
+# ----------------------------------------------------------------------------
+def test_mic_on_keeps_a_request_to_move_the_microphone(capsys, no_claude):
+    fake_listener(os.getpid(), status="listening")
+    config.write_json_atomic(config.grant_path(), {"pid": 1, "session_id": "x", "created_at": 1.0})
+    assert run(capsys, "mic", "on") == (0, "ears: the microphone is on.\n")
+    assert config.grant_path().exists()
+
+
 def test_pause_sets_the_switch_the_listener_watches(capsys, no_claude):
     fake_listener(
         os.getpid(), status="paused"

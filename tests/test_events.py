@@ -1,5 +1,9 @@
 import io
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 from donna_ears import events
 from donna_ears.batcher import Utterance
@@ -155,3 +159,32 @@ def test_an_unverified_utterance_is_marked_on_every_line_it_wraps_onto():
 def test_verified_speech_is_rendered_exactly_as_before():
     (line,) = events.lines_for(Utterance("hello", 0.0, 1.0, "en"))
     assert "?" not in line and line.endswith("] hello")
+
+
+# ----------------------------------------------------------------------------
+def test_only_events_reach_stdout_whatever_a_library_prints():
+    """C code writes to descriptor 1, as PortAudio does, past Python's sys.stdout."""
+    script = """
+import ctypes, logging, sys, time
+from donna_ears import events
+
+logging.basicConfig(stream=sys.stderr, format="%(message)s")
+out = events.EventWriter(events.claim_stdout(logging.getLogger()))
+libc = ctypes.CDLL(None)
+libc.puts(b"||PaMacCore (AUHAL)|| Error on line 2523: err='-50', msg=Unknown Error")
+libc.puts(b"my secret words")
+libc.fflush(None)
+out.emit("[heard 22:41:07] ol\u00e1")
+time.sleep(0.5)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        env={**os.environ, "PYTHONPATH": str(Path(events.__file__).resolve().parents[1])},
+    )
+    assert result.stdout == "[heard 22:41:07] ol\u00e1\n"
+    assert "PortAudio: ||PaMacCore (AUHAL)|| Error on line 2523" in result.stderr
+    assert "secret" not in result.stderr
+    assert "characters to stdout: dropped" in result.stderr

@@ -5,6 +5,7 @@
 // The listener (indicator.py) starts this program and talks to it over a pipe:
 //
 //   stdin   "on\t<text>"          show the pill      -> answers "on"
+//           "muted\t<text>"       show it, muted     -> answers "muted"
 //           "off"                 hide it            -> answers "off"
 //   EOF on stdin, or the parent process changing: exit.
 //
@@ -83,8 +84,11 @@ final class Indicator: NSObject, NSWindowDelegate {
         let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
         switch parts.first.map(String.init) ?? "" {
         case "on":
-            show(text: parts.count > 1 ? String(parts[1]) : "")
+            show(text: parts.count > 1 ? String(parts[1]) : "Mic on", muted: false)
             answer("on")
+        case "muted":
+            show(text: parts.count > 1 ? String(parts[1]) : "Mic muted", muted: true)
+            answer("muted")
         case "off":
             panel.orderOut(nil)
             dot.layer?.removeAllAnimations()
@@ -94,8 +98,14 @@ final class Indicator: NSObject, NSWindowDelegate {
         }
     }
 
-    private func show(text: String) {
-        label.stringValue = text.isEmpty ? "Mic on" : text
+    // -----------------------------------------------------------------------
+    /// Put the pill on screen, or change what it says.
+    /// - Parameters:
+    ///   - text: What it says.
+    ///   - muted: A still, grey dot instead of a pulsing red one.
+    private func show(text: String, muted: Bool) {
+        label.stringValue = text
+        dot.layer?.backgroundColor = (muted ? NSColor.systemGray : NSColor.systemRed).cgColor
         label.sizeToFit()
         let textWidth = min(label.frame.width, 460)
         label.frame = NSRect(
@@ -106,7 +116,7 @@ final class Indicator: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
 
         dot.layer?.removeAllAnimations()
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if !muted, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 1.0
             pulse.toValue = 0.35
