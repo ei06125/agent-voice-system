@@ -3,7 +3,28 @@ touch the real transcripts, the real control file or a running listener."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+
 import pytest
+
+
+def _forget_the_callers_repository() -> None:
+    """Under a git hook, GIT_DIR, GIT_INDEX_FILE and their like name the
+    repository being committed to, and they override ``git -C <dir>``: a test
+    that means a temporary repository would write to the real one. Done on
+    import, before any fixture or program starts."""
+    try:
+        listed = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True
+        ).stdout
+    except FileNotFoundError:
+        return  # without git no test can write to any repository
+    for name in listed.split():
+        os.environ.pop(name, None)
+
+
+_forget_the_callers_repository()
 
 
 @pytest.fixture(autouse=True)

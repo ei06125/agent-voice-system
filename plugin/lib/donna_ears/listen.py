@@ -24,7 +24,6 @@ import os
 import queue
 import signal
 import subprocess
-import sys
 import threading
 import time
 
@@ -32,6 +31,7 @@ from . import audio, config, events, grant, indicator, owner, ownercheck, stt, t
 from .batcher import Batcher, Utterance
 from .keyphrase import KeyPhrase
 from .lock import FileLock
+from .mute import MuteSwitch
 from .segmenter import FRAME_SAMPLES, SAMPLE_RATE, Segmenter
 
 # Exit status for "do not restart me": the launcher's supervisor loop respawns
@@ -119,6 +119,8 @@ class Listener:
         self._signalled: int | None = None
         self._done = threading.Event()
         self.owner_pid = int(os.environ.get("CLAUDE_PID") or 0) or os.getppid()
+        # The app this listener runs in, when it runs in one: it must not outlive it.
+        self.app_pid = int(os.environ.get("DONNA_APP_PID") or 0)
         self.session_id = os.environ.get("CLAUDE_CODE_SESSION_ID") or f"manual-{os.getpid()}"
         self.started_at = time.time()
         self.process_start = config.process_start(os.getpid())
@@ -140,6 +142,9 @@ class Listener:
         self._errors: dict[str, float] = {}
         self._state_lock = threading.Lock()
         self._state: dict = {}
+        # Set before the source is opened and cleared after it is closed:
+        # `ears mic off` takes False to mean that the device is not open.
+        self._device_open = False
         self._reopen = threading.Event()
         self._probing = threading.Event()
         self._lock = MicLock()  # replaced by the one a waiting thread acquired
@@ -164,10 +169,15 @@ class Listener:
         self.wake = KeyPhrase(cfg, log, self.error_once, out.notice)
         # The on-screen pill; made in _serve, and only for a real microphone.
         self.indicator: indicator.Indicator | None = None
+        # The mute press. Muted, the microphone is open and its audio dropped.
+        self.mute = MuteSwitch(bool(cfg["mute_gesture"]), log)
+        self.muted = False
+        self._muted_at = 0.0
 
     # ------------------------------------------------------------------ state
 
-    def write_state(self, status: str | None = None, **extra) -> None:
+    def write_state(self, status: str | None = None, **extra) -> bool:
+        """Publish what this listener is doing. False when it could not be written."""
         with self._state_lock:
             if status:
                 self._state["status"] = status
@@ -179,6 +189,7 @@ class Listener:
                 process_start=self.process_start,
                 unconfirmed=self._unconfirmed,
                 claude_pid=self.owner_pid,
+                app_pid=self.app_pid,
                 session_id=self.session_id,
                 started_at=self.started_at,
                 updated_at=time.time(),
@@ -195,12 +206,16 @@ class Listener:
                 speaker=dict(self.owner.counts, dropped=self.speaker_dropped),
                 last_voice_at=self.last_voice_wall,
                 whisper_pid=self.server.pid if self.server else 0,
+                muted=self.muted,
+                device_open=self._device_open,
                 indicator=self.indicator.status() if self.indicator else "off",
             )
             try:
                 config.write_json_atomic(config.state_path(os.getpid()), self._state)
             except OSError as exc:
                 self.log.warning("could not write state: %s", exc)
+                return False
+            return True
 
     def error_once(self, key: str, message: str) -> None:
         """Tell the model about a problem, without repeating it every second."""
@@ -248,6 +263,9 @@ class Listener:
                 self.stop.set()
             elif not config.pid_alive(self.owner_pid):
                 self.log.info("owner pid %s is gone: stopping", self.owner_pid)
+                self.stop.set()
+            elif self.app_pid and not config.pid_alive(self.app_pid):
+                self.log.info("app pid %s is gone: stopping", self.app_pid)
                 self.stop.set()
             elif self.out.broken:
                 self.log.info("stdout closed: stopping")
@@ -491,6 +509,8 @@ class Listener:
             self.log.info("handover: called off, the microphone stays here")
             return False
         self.log.info("handover: released the microphone")
+        # Only now: a handover that is called off serves again, still muted.
+        self._unmute()
         self.write_state("standby", detail="another session holds the microphone", queued=False)
 
         # Do not queue up again before it has been taken, unless it is already
@@ -527,6 +547,7 @@ class Listener:
             speaker=str(self.cfg["speaker"]),
         )
         if granted:
+            self._unmute()  # `ears resume` always means: hear me
             self.log.info("grant: `ears resume` gave this session the microphone")
         self._handing_over = False
         self._reopen.clear()
@@ -583,7 +604,7 @@ class Listener:
         try:
             code = self._capture(source)
         finally:
-            source.close()
+            self._close(source)
         if not self._handing_over:
             return code
         self.write_state("standby", detail="handing the microphone over")
@@ -674,6 +695,10 @@ class Listener:
                     self._submit(segmenter.flush(time.time()))
                     self._handing_over = True
                     break
+                if self.muted and (verdict == "mine" or config.unmute_asked_at() >= self._muted_at):
+                    self._unmute()
+                    segmenter.reset()
+                    self.vad.reset_states()
                 control = config.read_control()
                 self._apply_control(control)
                 if control["paused"] != paused:
@@ -682,8 +707,9 @@ class Listener:
                     retry_at = 0.0
                     if paused:
                         self._submit(segmenter.flush(time.time()))
-                        source.close()
+                        self._close(source)
                         opened = False
+                        self._unmute()  # closed now; opening it again is asked for
                         kept = False  # the state now says paused, not kept
                         self.write_state("paused")
 
@@ -702,7 +728,7 @@ class Listener:
             if self._reopen.is_set():
                 self._reopen.clear()
                 self._submit(segmenter.flush(time.time()))
-                source.close()
+                self._close(source)
                 opened = False
                 next_control = 0.0  # look at the grant again before opening
                 continue
@@ -733,13 +759,24 @@ class Listener:
                 if kept:
                     kept = False
                     self.write_state("starting")
-                # The last thing before the open, after every write and log
-                # above: a stop that arrived meanwhile must not open the device.
-                if self._stopping():
-                    break
                 try:
+                    # Say "opening", then look at the switch: `ears mic off`
+                    # sets the switch and then reads the state, so one of the
+                    # two sees the other.
+                    self._device_open = True
+                    if not self.write_state():
+                        raise audio.SourceError("cannot write the listener state")
+                    if config.read_control()["paused"]:
+                        self._device_open = False
+                        next_control = 0.0
+                        continue
+                    # The last thing before the open, after every write and log
+                    # above: a stop that arrived meanwhile must not open the device.
+                    if self._stopping():
+                        break
                     source.open()
                 except audio.SourceError as exc:
+                    self._device_open = False
                     failures += 1
                     self.write_state("error", detail=str(exc))
                     self.log.warning("open failed (%s): %s", failures, exc)
@@ -748,8 +785,14 @@ class Listener:
                     retry_at = time.monotonic() + min(30.0, OPEN_BACKOFF_S**failures)
                     continue
                 failures = 0
+                if config.read_control()["paused"]:  # switched off during the open
+                    self._close(source)
+                    next_control = 0.0
+                    continue
                 opened = True
                 self._on_open(source.name)
+                if source.is_microphone:
+                    self.mute.start()
                 segmenter.reset()
                 self.vad.reset_states()
                 last_frame = time.monotonic()
@@ -767,23 +810,42 @@ class Listener:
             if frame is None:
                 if now - last_frame > 3.0:
                     self.log.warning("no audio for 3 s: reopening %s", source.name)
-                    source.close()
+                    self._close(source)
                     opened = False
                     next_control = 0.0  # look at the grant again before opening
                 self._tick(segmenter.in_speech, now - last_voice)
                 continue
             last_frame = now
 
+            if source.is_microphone:
+                wanted = self.mute.poll()
+                if wanted and not self.muted:
+                    self._submit(segmenter.flush(time.time()))  # said before the press
+                    self._mute()
+                elif self.muted and not wanted:
+                    self._unmute()
+                    segmenter.reset()
+                    self.vad.reset_states()
+                if self.muted:
+                    silent_since = None
+                    self._tick(False, now - last_voice)
+                    next_probe = self._probe_if_due(source, next_probe, now)
+                    continue
+
             if source.is_microphone and not warned_silent:
                 if float(abs(frame).max()) == 0.0:
                     silent_since = silent_since or now
                     if now - silent_since > 6.0:
                         warned_silent = True
-                        app = os.environ.get("TERM_PROGRAM") or "your terminal app"
+                        app = (
+                            "DraftEARs"
+                            if self.app_pid
+                            else os.environ.get("TERM_PROGRAM") or "your terminal app"
+                        )
                         self.error_once(
                             "silent",
                             f"the microphone ({source.name}) is delivering pure digital silence. "
-                            "On macOS that usually means the terminal has no microphone "
+                            "On macOS that usually means the app has no microphone "
                             "permission: System Settings > Privacy & Security > Microphone, "
                             f"enable {app}, then restart the session.",
                         )
@@ -825,13 +887,8 @@ class Listener:
             self._submit(segmenter.push(frame, probability, time.time()))
             self._tick(segmenter.in_speech, now - last_voice)
 
-            if source.follows_default and now >= next_probe and not segmenter.in_speech:
-                next_probe = now + 15.0
-                if not self._probing.is_set():
-                    self._probing.set()
-                    threading.Thread(
-                        target=self._probe_default, args=(source.name,), daemon=True
-                    ).start()
+            if not segmenter.in_speech:
+                next_probe = self._probe_if_due(source, next_probe, now)
 
         if ended:
             # A file source ran out: transcribe and deliver what is left, then go.
@@ -839,6 +896,45 @@ class Listener:
             self._stt_queue.join()
             self._flush()
         return 0
+
+    # ------------------------------------------------------------------------
+    def _close(self, source) -> None:
+        source.close()
+        self._device_open = False
+
+    # ------------------------------------------------------------------------
+    def _probe_if_due(self, source, due: float, now: float) -> float:
+        """Look for a new default input now and then. Returns when to look next."""
+        if not source.follows_default or now < due:
+            return due
+        if not self._probing.is_set():
+            self._probing.set()
+            threading.Thread(target=self._probe_default, args=(source.name,), daemon=True).start()
+        return now + 15.0
+
+    # ------------------------------------------------------------------------
+    def _mute(self) -> None:
+        """Drop what the microphone hears from here on, then say so on screen."""
+        self.muted = True
+        self._muted_at = time.time()
+        self._epoch += 1
+        self.log.info("muted by the headphones")
+        if self.indicator:
+            self.indicator.set_muted(True)
+        self.write_state()
+
+    # ------------------------------------------------------------------------
+    def _unmute(self) -> None:
+        """Undo a mute, whoever asked. The pill changes before anything is heard."""
+        if not self.muted:
+            return
+        self.mute.clear()
+        if self.indicator:
+            self.indicator.set_muted(False)
+        self.muted = False
+        self._epoch += 1
+        self.log.info("unmuted")
+        self.write_state()
 
     def _probe_default(self, current: str) -> None:
         try:
@@ -1043,14 +1139,10 @@ def main(args) -> int:
     config.ensure_dirs()
     cfg = config.load()
     log = make_logger()
-    out = events.EventWriter(sys.stdout)
+    out = events.EventWriter(events.claim_stdout(log))
     code = Listener(cfg, args, out, log).run()
     # Leave without running interpreter finalisers. Everything worth keeping is
     # already on disk, and an audio library's exit handler that hangs would
     # keep this process, and the microphone indicator, alive.
     logging.shutdown()
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
     os._exit(code)

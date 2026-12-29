@@ -9,6 +9,7 @@ writing end of a pipe to it:
 
 * it starts hidden and shows only on the listener's ``on``, sent just before
   the microphone is opened, and hides on ``off``, sent just after it is closed;
+* ``muted`` shows it too, saying that what the open microphone hears is dropped;
 * it answers each command, so "shown" here means the window really was put on
   screen, not that a line was written;
 * it exits when the pipe closes. That needs no teardown code in the listener,
@@ -195,6 +196,8 @@ class Indicator:
         self.required = self.mode == "require"
         title = " ".join(str(cfg.get("indicator_title") or "").split())[:40]
         self.text = f"{title} · mic on" if title else "Mic on"
+        self.muted_text = f"{title} · muted" if title else "Mic muted"
+        self.muted = False  # the microphone is open, and what it hears is dropped
         self.log = log
         self.shown = False
         self.problem = ""
@@ -240,7 +243,8 @@ class Indicator:
             for _ in range(2):
                 if not self._start():
                     break
-                if self._widget.command(f"on\t{self.text}", "on", ACK_TIMEOUT_S):
+                word, text = ("muted", self.muted_text) if self.muted else ("on", self.text)
+                if self._widget.command(f"{word}\t{text}", word, ACK_TIMEOUT_S):
                     self.shown = True
                     self.problem = ""
                     return True
@@ -261,6 +265,15 @@ class Indicator:
                 # Never leave a pill up over a closed microphone.
                 widget.kill()
                 self._widget = None
+
+    # ------------------------------------------------------------------------
+    def set_muted(self, muted: bool) -> None:
+        """Make the pill, now or when it is next shown, say muted or on."""
+        if muted == self.muted:
+            return
+        self.muted = muted
+        if self.shown:
+            self.show()
 
     def ensure(self) -> bool:
         """The microphone is open: is the pill still up? Bring it back if not."""

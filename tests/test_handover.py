@@ -2443,3 +2443,117 @@ def test_a_stop_during_the_starting_write_opens_nothing(world, monkeypatch, tmp_
         listener.stop.set()
         thread.join(3.0)
         listener._lock.release()
+
+
+# ------------------------------------------------------------ mute and handover
+
+
+class Unpressed:
+    """Stands in for MuteSwitch."""
+
+    def clear(self) -> None:
+        pass
+
+
+def a_muted_holder(monkeypatch) -> listen.Listener:
+    listener = make_listener(monkeypatch)
+    listener.mute = Unpressed()
+    listener._mute()
+    assert listener._lock.try_acquire()
+    return listener
+
+
+def test_a_mute_ends_when_the_microphone_has_moved(monkeypatch):
+    listener = a_muted_holder(monkeypatch)
+    monkeypatch.setattr(listen, "HANDOVER_SETTLE_S", 0.1)
+    a_waiter_that_is(queued=True)
+    assert let_go_within(listener) is None
+    assert listener.muted is False
+    state = config.read_json(config.state_path(os.getpid()))
+    assert state["status"] == "standby" and state["muted"] is False
+
+
+def test_a_mute_stays_when_the_handover_is_called_off(monkeypatch):
+    listener = a_muted_holder(monkeypatch)
+    try:
+        a_waiter_that_is(queued=False)
+        monkeypatch.setattr(listen, "HANDOVER_TARGET_S", 0.2)
+        assert let_go_within(listener) is False  # expired: it serves again
+        assert listener.muted is True
+    finally:
+        listener._lock.release()
+
+
+# --------------------------------------------------- `ears mic off` during an open
+
+
+class SlowSource(SteadySource):
+    """A source whose ``open()`` does not return until the test lets it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.proceed = threading.Event()
+
+    def open(self) -> None:
+        self.entered.set()
+        assert self.proceed.wait(10)
+        super().open()
+
+
+def test_mic_off_is_not_reported_until_an_open_under_way_has_been_undone(monkeypatch, capsys):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "CONTROL_POLL_S", 30.0)  # the next poll is far off
+    statuses = []
+    written = listener.write_state
+
+    def write_state(status=None, **extra):
+        statuses.append(status)
+        return written(status, **extra)
+
+    listener.write_state = write_state
+    listener.write_state("starting")
+    source = SlowSource()
+    thread = capturing(listener, source)
+    codes: list[int] = []
+    switch = threading.Thread(target=lambda: codes.append(cli.main(["mic", "off"])), daemon=True)
+    try:
+        assert source.entered.wait(5)
+        switch.start()
+        switch.join(1.0)
+        assert switch.is_alive(), "reported off while the device was opening"
+        source.proceed.set()
+        switch.join(5.0)
+        assert codes == [0]
+        assert source.closes >= source.opens == 1
+        assert "listening" not in statuses
+        assert config.read_json(config.state_path(os.getpid()))["device_open"] is False
+    finally:
+        source.proceed.set()
+        listener.stop.set()
+        thread.join(3.0)
+
+
+def test_a_pause_just_before_the_open_keeps_the_device_closed(monkeypatch):
+    listener = make_listener(monkeypatch)
+    monkeypatch.setattr(listen, "CONTROL_POLL_S", 30.0)
+    written = listener.write_state
+
+    def write_state(status=None, **extra):
+        if listener._device_open:  # said "opening": a pause lands now
+            grant.pause()
+        return written(status, **extra)
+
+    listener.write_state = write_state
+    source = SteadySource()
+    thread = capturing(listener, source)
+    try:
+        wait_for(lambda: detail_status() == "paused", 5, "it to say paused")
+        assert source.opens == 0
+    finally:
+        listener.stop.set()
+        thread.join(3.0)
+
+
+def detail_status() -> str:
+    return config.read_json(config.state_path(os.getpid())).get("status", "")

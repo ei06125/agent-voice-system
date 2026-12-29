@@ -17,6 +17,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -26,6 +27,7 @@ MAX_LINE = 460
 MAX_EVENT = 2600
 ERROR_PREFIX = "[ears error] "
 NOTICE_PREFIX = "[ears] "
+PORTAUDIO_PREFIX = "||PaMacCore"  # how PortAudio starts the errors it prints
 
 
 def stamp(wall: float) -> str:
@@ -81,6 +83,33 @@ def render(utterances: list[Utterance]) -> list[str]:
             size += len(line) + 1
     if current:
         events.append("\n".join(current))
+    return events
+
+
+# ----------------------------------------------------------------------------
+def claim_stdout(log):
+    """Keep stdout for events: return a stream for them, and divert the rest.
+
+    Libraries print to file descriptor 1 on their own (PortAudio, when a
+    device goes away), and every line there wakes the model. So the events get
+    a private copy of it, and descriptor 1 becomes a pipe back to here.
+    PortAudio's errors go to the log. Anything else is dropped and only
+    counted: it might be something that was said.
+    """
+    events = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    read_fd, write_fd = os.pipe()
+    os.dup2(write_fd, 1)
+    os.close(write_fd)
+
+    def divert() -> None:
+        with os.fdopen(read_fd, encoding="utf-8", errors="replace") as printed:
+            for line in printed:
+                if line.startswith(PORTAUDIO_PREFIX):
+                    log.warning("PortAudio: %s", line.strip()[:300])
+                elif line.strip():
+                    log.warning("a library printed %s characters to stdout: dropped", len(line))
+
+    threading.Thread(target=divert, name="stdout", daemon=True).start()
     return events
 
 
