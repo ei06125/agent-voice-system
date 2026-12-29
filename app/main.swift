@@ -114,14 +114,21 @@ final class Session {
             start(variables)
         case .notDetermined:
             send("[ears] waiting for the user to allow the microphone for \(appName)\n")
-            requestMicrophone { [weak self] _ in
+            requestMicrophone { [weak self] granted in
                 guard let self, !self.closed else { return }
-                self.authorize(variables)
+                // Not by asking for the status again: it may still be undetermined.
+                if granted { self.start(variables) } else { self.refuse() }
             }
         default:
-            finish(status: 75, error: "\(appName) may not use the microphone. Allow it in System "
-                + "Settings > Privacy & Security > Microphone, then start a new session.")
+            refuse()
         }
+    }
+
+    // -----------------------------------------------------------------------
+    /// Tell the client that the app has no permission to record.
+    private func refuse() {
+        finish(status: 75, error: "\(appName) may not use the microphone. Allow it in System "
+            + "Settings > Privacy & Security > Microphone, then start a new session.")
     }
 
     // -----------------------------------------------------------------------
@@ -278,6 +285,7 @@ struct ListenerState {
     let session: String
     let agentPid: pid_t
     let isMuted: Bool  // with the headphones: open, and what it hears is dropped
+    let deviceOpen: Bool  // true from just before the device is opened until it is closed
 
     /// Whether it has the microphone open.
     var isListening: Bool { status == "listening" }
@@ -319,7 +327,8 @@ func runningListeners() -> [ListenerState] {
             device: state["device"] as? String ?? "the microphone",
             session: state["session_id"] as? String ?? "?",
             agentPid: state["claude_pid"] as? Int32 ?? 0,
-            isMuted: state["muted"] as? Bool ?? false)
+            isMuted: state["muted"] as? Bool ?? false,
+            deviceOpen: state["device_open"] as? Bool ?? false)
     }
     return states.filter(\.hasMicrophone) + states.filter { !$0.hasMicrophone }
 }
@@ -489,10 +498,12 @@ final class Host: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// the microphone is really closed.
     private func showState() {
         guard let button = statusItem?.button else { return }
-        let open = runningListeners().first(where: \.isListening)
+        let listeners = runningListeners()
+        let open = listeners.first(where: \.isListening)
+        let closed = open == nil && !listeners.contains(where: \.deviceOpen)
         let (symbol, state) =
             open?.isMuted == true ? ("mic.badge.xmark", "muted")
-            : open == nil && microphoneIsOff() ? ("mic.slash", "off") : ("ear", "on")
+            : closed && microphoneIsOff() ? ("mic.slash", "off") : ("ear", "on")
         guard symbol != shownSymbol else { return }
         shownSymbol = symbol
         button.image = NSImage(

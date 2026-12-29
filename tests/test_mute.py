@@ -240,3 +240,57 @@ def test_macos_reports_a_mute_to_the_switch():
     switch.clear()
     assert switch.poll() is False
     assert not switch._application.isInputMuted()
+
+
+# ----------------------------------------------------------------------------
+def test_a_new_default_input_is_noticed_while_muted(listener, monkeypatch):
+    listener.mute.wanted = True
+    clock = iter(np.arange(0.0, 10_000.0, 1.0))
+    monkeypatch.setattr(listen.time, "monotonic", lambda: float(next(clock)))
+    monkeypatch.setattr(listen.audio, "probe_default_input", lambda: "Desk Mic")
+    source = Mic(listener, [say(0.0)] * 30)
+    source.follows_default = True
+    listener._capture(source)
+    deadline = time.time() + 5
+    while source.opens < 2 and listener._probing.is_set() and time.time() < deadline:
+        time.sleep(0.01)
+    assert source.opens > 1 or listener._reopen.is_set()
+    assert listener.muted
+
+
+# ----------------------------------------------------------------------------
+def test_a_refused_handler_leaves_the_press_unavailable(monkeypatch):
+    """PyObjC gives these selectors' NSError pointer no direction, so they
+    return the BOOL alone, not ``(ok, error)``."""
+
+    class Application:
+        def setInputMuteStateChangeHandler_error_(self, handler, error):  # noqa: ARG002
+            return False
+
+    modules = __import__("sys").modules
+    avf = types.ModuleType("AVFAudio")
+    avf.AVAudioApplication = types.SimpleNamespace(sharedInstance=Application)
+    avf.AVAudioApplicationInputMuteStateChangeNotification = "changed"
+    foundation = types.ModuleType("Foundation")
+    foundation.NSDate = foundation.NSNotificationCenter = None
+    foundation.NSDefaultRunLoopMode = foundation.NSRunLoop = None
+    monkeypatch.setattr(mute.sys, "platform", "darwin")
+    monkeypatch.setitem(modules, "AVFAudio", avf)
+    monkeypatch.setitem(modules, "Foundation", foundation)
+    switch = mute.MuteSwitch(True, LOG)
+    switch.start()
+    assert switch._application is None and switch._enabled is False
+
+
+# ----------------------------------------------------------------------------
+@pytest.mark.skipif(__import__("sys").platform != "darwin", reason="needs macOS")
+@pytest.mark.parametrize("name", ["setInputMuteStateChangeHandler_error_", "setInputMuted_error_"])
+def test_the_mute_selectors_return_a_bool_alone(name):
+    """What ``MuteSwitch`` relies on, read from the bridge's metadata."""
+    avf = pytest.importorskip("AVFAudio")
+    method = getattr(avf.AVAudioApplication, name, None)
+    if method is None:
+        pytest.skip("needs macOS 14")
+    metadata = method.__metadata__()
+    assert metadata["retval"]["type"] == b"Z"
+    assert metadata["arguments"][-1]["type"] == b"^@"  # o^@ would add the error to the result

@@ -3,7 +3,8 @@
 It connects to the app, which runs the listener under its own microphone
 permission, and copies what the listener prints to stdout. The connection is
 also the lifeline: when this process ends, however it ends, the app stops the
-listener. If the app goes away (an upgrade, say), it is opened again.
+listener. If the app goes away (an upgrade, say), it is opened again. Once
+it has been uninstalled, this ends instead.
 
 Standard library only: it runs under a bare ``python3``.
 """
@@ -63,11 +64,18 @@ def open_app(app: str) -> None:
 
 
 # ----------------------------------------------------------------------------
-def connect(app: str) -> socket.socket | None:
-    """Return a connection to the app, opening it if needed; None if it never answers."""
+def connect() -> socket.socket | None:
+    """Return a connection to the app, opening it if needed.
+
+    None if it never answers, or as soon as it is no longer installed: what
+    scripts/install.sh recorded is read again before each try.
+    """
     deadline = time.monotonic() + CONNECT_S
     open_at = 0.0
     while time.monotonic() < deadline:
+        app = config.app_path()
+        if not app:
+            return None
         link = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             link.connect(str(config.app_socket_path()))
@@ -119,11 +127,14 @@ def relay(link: socket.socket) -> int | None:
 def main() -> int:
     """Serve this session until its listener ends. Returns the exit status."""
     config.ensure_dirs()
-    app = config.app_path()
     failures = 0
     while True:
-        link = connect(app)
+        link = connect()
         if link is None:
+            app = config.app_path()
+            if not app:
+                print("[ears] the voice app was removed, so this session has stopped listening.")
+                return 0
             print(
                 f"{events.ERROR_PREFIX}the voice app did not start ({app}). Open it by hand, "
                 "or run scripts/install.sh again, then restart the session.",

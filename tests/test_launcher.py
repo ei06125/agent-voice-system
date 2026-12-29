@@ -221,3 +221,23 @@ def test_the_start_marker_comes_before_any_listener_code(tmp_path):
     assert result.returncode == 1
     assert "cannot record that the listener started" in result.stderr
     assert not imported.exists()
+
+
+# ----------------------------------------------------------------------------
+def test_no_listener_is_started_again_once_its_app_is_gone(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runs = tmp_path / "runs"
+    uv = bin_dir / "uv"
+    uv.write_text(f"#!/bin/bash\necho run >>{runs}\nexit 1\n")
+    uv.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EARS_")}
+    env.update(
+        PATH=f"{bin_dir}:{env['PATH']}",
+        DONNA_HOME=str(tmp_path / "donna"),
+        CLAUDE_PID=str(os.getpid()),  # the session lives on
+        DONNA_APP_PID=str(dead_pid()),
+    )
+    result = subprocess.run([str(LAUNCHER), "listen"], env=env, capture_output=True, timeout=30)
+    assert result.returncode == 0
+    assert runs.read_text().count("run") == 1

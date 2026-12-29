@@ -222,8 +222,27 @@ def cmd_status(args) -> int:
     return 0
 
 
-def _wait_for(status: str, timeout: float = 2.0, pid: int = 0) -> bool:
-    """Until the listener holding the microphone, or listener ``pid``, says so."""
+def _closed(listener: dict) -> bool:
+    """Whether a listener says its device is closed. One of an older donna does
+    not say: only the statuses it reaches after closing count."""
+    if "device_open" in listener:
+        return not listener["device_open"]
+    return listener.get("status") in ("paused", "standby")
+
+
+def _wait_closed(timeout: float) -> bool:
+    """Until every listener says its device is closed. Call after `grant.pause`."""
+    deadline = time.monotonic() + timeout
+    while not all(_closed(item) for item in config.listeners()):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def _wait_for(status: str, timeout: float = 2.0, pid: int = 0, unmuted: bool = False) -> bool:
+    """Until the listener holding the microphone, or listener ``pid``, says so.
+    ``unmuted``: and says that no mute press is in force."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         listeners = config.listeners()
@@ -231,7 +250,7 @@ def _wait_for(status: str, timeout: float = 2.0, pid: int = 0) -> bool:
             found = next((item for item in listeners if item.get("pid") == pid), None)
         else:
             found = _active(listeners)
-        if found and found.get("status") == status:
+        if found and found.get("status") == status and not (unmuted and found.get("muted")):
             return True
         time.sleep(0.1)
     return False
@@ -244,7 +263,7 @@ def cmd_pause(args) -> int:  # noqa: ARG001
         print("ears: no active listener to pause.")
         return 1
     grant.pause()
-    confirmed = _wait_for("paused")
+    confirmed = _wait_closed(timeout=2.0)
     print(
         "ears: paused - the microphone is closed"
         + ("." if confirmed else " (not confirmed yet; check `ears status`).")
@@ -335,7 +354,7 @@ def cmd_resume(args) -> int:  # noqa: ARG001
         return 1
     if _active([mine]):
         grant.resume_holder()
-        confirmed = _wait_for("listening", timeout=4.0, pid=mine["pid"])
+        confirmed = _wait_for("listening", timeout=4.0, pid=mine["pid"], unmuted=True)
         print(
             "ears: listening again."
             if confirmed
@@ -369,19 +388,16 @@ def cmd_mic(args) -> int:
     """
     if args.state == "off":
         grant.pause()
-        deadline = time.monotonic() + 4.0
-        while any(item.get("status") == "listening" for item in config.listeners()):
-            if time.monotonic() >= deadline:
-                print("ears: the microphone is not confirmed closed; check `ears status`.")
-                return 1
-            time.sleep(0.1)
+        if not _wait_closed(timeout=4.0):
+            print("ears: the microphone is not confirmed closed; check `ears status`.")
+            return 1
         print("ears: the microphone is off.")
         return 0
     grant.set_control(paused=False, unmute_at=time.time())
     if not _active(config.listeners()):
         print("ears: the microphone is on; it opens when a session starts listening.")
         return 0
-    if _wait_for("listening", timeout=4.0):
+    if _wait_for("listening", timeout=4.0, unmuted=True):
         print("ears: the microphone is on.")
         return 0
     print("ears: the microphone is not open yet; check `ears status`.")

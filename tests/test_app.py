@@ -219,3 +219,41 @@ def test_the_client_prints_events_and_keeps_the_exit_status_to_itself(monkeypatc
 # ----------------------------------------------------------------------------
 def test_a_connection_lost_without_a_status_means_the_app_went_away(monkeypatch, capfd):
     assert _run(monkeypatch, capfd, b"[heard] a\n")[0] is None
+
+
+# ----------------------------------------------------------------------------
+def test_an_uninstalled_app_is_not_opened_again(donna_home, monkeypatch, capfd):
+    registered = donna_home / "app-path"
+    registered.write_text("/Applications/Stand-in.app\n")
+    opened, links = [], []
+
+    class Link:
+        def __init__(self, *args):
+            pass
+
+        def connect(self, path):
+            if not links:
+                links.append(path)
+                return
+            raise OSError("nobody there")
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def uninstalled(link):  # noqa: ARG001
+        registered.unlink()
+        return None  # the app went away
+
+    monkeypatch.setattr(app_client.socket, "socket", Link)
+    monkeypatch.setattr(app_client, "relay", uninstalled)
+    monkeypatch.setattr(app_client, "open_app", opened.append)
+    monkeypatch.setattr(app_client, "CONNECT_S", 1.0)
+    assert app_client.main() == 0
+    assert opened == []
+    assert "was removed" in capfd.readouterr().out

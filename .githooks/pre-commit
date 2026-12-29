@@ -30,6 +30,11 @@ if ! gitleaks protect --source "$repo_root" --staged --redact -v; then
   exit 1
 fi
 
+# git hands a hook GIT_DIR, GIT_INDEX_FILE and their like. They override
+# `git -C`, so a test with its own repository would write to this one.
+# Unset after gitleaks, which needs the index being committed.
+unset $(git rev-parse --local-env-vars)
+
 status=0
 ran_any=0
 

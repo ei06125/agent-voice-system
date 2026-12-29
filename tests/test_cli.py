@@ -401,3 +401,57 @@ def test_ears_speaker_switches_the_mode_at_runtime(capsys, no_claude):
     assert config.read_control()["speaker"] == "shadow"
     _, out = run(capsys, "speaker")
     assert "speaker check is shadow" in out
+
+
+# ----------------------------------------------------------------------------
+def a_clock_that_runs_out(monkeypatch) -> None:
+    """Let a wait for the listener time out at once."""
+    clock = iter(range(0, 1000, 3))
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
+
+
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "state, confirmed",
+    [
+        ({"status": "starting", "device_open": True}, False),  # inside source.open()
+        ({"status": "error", "device_open": True}, False),  # inside a retried open
+        ({"status": "paused", "device_open": True}, False),  # opening after a pause was lifted
+        ({"status": "starting"}, False),  # an older listener: it does not say
+        ({"status": "starting", "device_open": False}, True),  # downloading the model
+        ({"status": "error", "device_open": False}, True),  # between two tries
+        ({"status": "paused", "device_open": False}, True),
+    ],
+)
+def test_mic_off_waits_for_the_holder_to_say_the_device_is_closed(
+    capsys, no_claude, monkeypatch, state, confirmed
+):
+    fake_listener(os.getpid(), **state)
+    a_clock_that_runs_out(monkeypatch)
+    code, out = run(capsys, "mic", "off")
+    assert code == (0 if confirmed else 1)
+    assert ("not confirmed" in out) is not confirmed
+
+
+# ----------------------------------------------------------------------------
+def test_mic_on_is_not_claimed_while_the_listener_is_still_muted(capsys, no_claude, monkeypatch):
+    fake_listener(os.getpid(), status="listening", muted=True)
+    a_clock_that_runs_out(monkeypatch)
+    code, out = run(capsys, "mic", "on")
+    assert code == 1 and "not open yet" in out
+
+
+# ----------------------------------------------------------------------------
+def test_resume_is_not_claimed_while_the_listener_is_still_muted(capsys, monkeypatch):
+    monkeypatch.setenv("CLAUDE_PID", "4242")
+    fake_listener(os.getpid(), claude_pid=4242, status="listening", muted=True)
+    a_clock_that_runs_out(monkeypatch)
+    _, out = run(capsys, "resume")
+    assert "listening again" not in out and "check `ears status`" in out
+
+
+# ----------------------------------------------------------------------------
+def test_pause_is_confirmed_although_the_listener_was_muted(capsys, no_claude):
+    fake_listener(os.getpid(), status="paused", muted=True)
+    assert "not confirmed" not in run(capsys, "pause")[1]

@@ -96,6 +96,11 @@ case "$command_name" in
         >>"$log_file") 2>/dev/null
     }
 
+    # Run by the app, a listener must not be started once the app is gone.
+    app_gone() {
+      [ -n "${DONNA_APP_PID:-}" ] && ! kill -0 "$DONNA_APP_PID" 2>/dev/null
+    }
+
     delay=2
     quick_failures=0
     while :; do
@@ -130,6 +135,7 @@ case "$command_name" in
       # 0: clean stop. 75: a problem only the user can fix, already reported.
       case "$status" in 0 | 75) exit "$status" ;; esac
       kill -0 "$owner" 2>/dev/null || exit 0
+      app_gone && exit 0
 
       if [ $(($(date +%s) - started)) -lt 20 ]; then
         quick_failures=$((quick_failures + 1))
@@ -145,6 +151,7 @@ case "$command_name" in
       sleep "$delay" &
       wait $!
       [ "$stopping" -eq 1 ] && exit 0
+      app_gone && exit 0
       [ "$delay" -lt 30 ] && delay=$((delay * 2))
     done
     ;;

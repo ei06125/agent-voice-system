@@ -96,9 +96,18 @@ quit_app() {
 }
 
 # ----------------------------------------------------------------------------
+has_compiler() { xcode-select -p >/dev/null 2>&1 && command -v swiftc >/dev/null 2>&1; }
+
+# ----------------------------------------------------------------------------
+# $DONNA_HOME holds transcripts: whatever is created in it is for this user only.
+private_dir() { (umask 077 && mkdir -p "$1"); }
+
+# ----------------------------------------------------------------------------
 # Build and sign the app into $work.
 # $1: the checkout to build from.
 build_app() {
+  # Before the signing identity is made in the keychain.
+  has_compiler || die "no Swift compiler, which the app needs: xcode-select --install"
   "$1/scripts/sign-app.sh" create
   "$1/scripts/build-app.sh" --output "$work/app" >/dev/null
 }
@@ -113,7 +122,7 @@ place_app() {
   [ ! -e "$target" ] || mv "$target" "$work/previous.app"
   mv "$incoming" "$target"
   if has_old_app; then mv "$applications/$old_app_name" "$work/renamed.app"; fi
-  printf '%s\n' "$target" >"$home/app-path"
+  (umask 077 && printf '%s\n' "$target" >"$home/app-path")
   quit_app
   echo "Installed $target"
   if [ "$open_app" -eq 1 ]; then
@@ -124,7 +133,7 @@ place_app() {
 
 if [ "$app_only" -eq 1 ] && [ "$uninstall" -eq 0 ]; then
   check_installed_app
-  mkdir -p "$home"
+  private_dir "$home"
   work="$(mktemp -d)"
   build_app "$repo"
   place_app
@@ -157,8 +166,9 @@ command -v uv >/dev/null 2>&1 || missing="$missing uv"
 command -v whisper-server >/dev/null 2>&1 || missing="$missing whisper-cpp"
 [ -z "$missing" ] || die "missing:$missing   (brew install$missing)"
 # The on-screen "mic on" pill is compiled on first use. Without a compiler the
-# listener still runs and says the pill is missing, so this only warns.
-if ! xcode-select -p >/dev/null 2>&1 || ! command -v swiftc >/dev/null 2>&1; then
+# listener still runs and says the pill is missing, so this only warns. A release
+# that has the app cannot be built without one: build_app stops then.
+if ! has_compiler; then
   echo "install: warning: no Swift compiler, so the on-screen microphone indicator cannot be built." >&2
   echo "install:          xcode-select --install   (or set \"indicator\": \"off\" in $home/config.json)" >&2
 fi
@@ -190,7 +200,7 @@ if [ -x "$work/source/scripts/build-app.sh" ]; then
   build_app "$work/source"
 fi
 
-mkdir -p "$dir/.claude-plugin"
+private_dir "$dir/.claude-plugin"
 cat >"$dir/.claude-plugin/marketplace.json" <<EOF
 {
   "name": "$MARKETPLACE",
